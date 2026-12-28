@@ -29,6 +29,7 @@ if TYPE_CHECKING:
 
 SANDBOX_VERSION = "bubblewrap-task-v1"
 PYTHON = "/usr/bin/python3"
+PUBLIC_TEST_COMMAND = "python3 -m unittest discover -s tests -v"
 
 
 class ShellExecutionInterceptor(Protocol):
@@ -98,15 +99,12 @@ class Sandbox:
         return [*self.prefix(), "--chdir", str(cwd), "--", *command]
 
     def verification_command(self, *, post_success_signal: Path | None = None) -> str:
-        # CompletionVerifier supplies the actual Full worktree as cwd. Resolve
-        # PWD in the trusted launch shell, before entering the namespace. Do
-        # not inherit the Agent sandbox's controller or original-workspace mounts.
+        # Resolve PWD before entering the namespace. Do not inherit the Agent
+        # sandbox's controller or original-workspace mounts.
         writable = (post_success_signal.parent,) if post_success_signal is not None else ()
         prefix = Sandbox(writable=writable).prefix()
         command = (
-            shlex.join(prefix)
-            + ' --bind "$PWD" "$PWD" --chdir "$PWD" -- '
-            + shlex.join([PYTHON, "-m", "unittest", "discover", "-s", "tests", "-v"])
+            shlex.join(prefix) + ' --bind "$PWD" "$PWD" --chdir "$PWD" -- ' + PUBLIC_TEST_COMMAND
         )
         if post_success_signal is None:
             return command
@@ -125,7 +123,7 @@ class Sandbox:
             )
         )
         inner = (
-            shlex.join([PYTHON, "-m", "unittest", "discover", "-s", "tests", "-v"])
+            PUBLIC_TEST_COMMAND
             + " && "
             + shlex.join(
                 [PYTHON, "-I", "-c", handshake, str(post_success_signal), str(acknowledgement)]
@@ -166,20 +164,28 @@ class BenchmarkEnvironment:
         self.workspace = workspace.resolve()
         if not sandbox.writable or sandbox.writable[0].resolve() != self.workspace:
             raise ValueError("First writable sandbox mount must be the active workspace")
+        self._source = self.workspace
         self._auxiliary_writable = sandbox.writable[1:]
         self._base_readonly = sandbox.readonly
         self._execution_interceptor = execution_interceptor
+        self.verification_signal: Path | None = None
         self.executor = LocalShellExecutor(
             logger=get_logger(__name__),
             working_directory=self.workspace,
         )
 
-    def bind_workspace(self, workspace: Path, *, readonly: tuple[Path, ...] = ()) -> None:
+    def bind_workspace(self, workspace: Path, *, read_only: bool = False) -> None:
         """Replace the sole task mount when Full switches to its Run worktree."""
         self.workspace = workspace.resolve()
+        readonly = self._base_readonly
+        if read_only:
+            readonly += (self.workspace,)
+        elif self.workspace != self._source and (self._source / ".git").is_dir():
+            # Linked worktrees need shared metadata for git status and diff.
+            readonly += (self._source / ".git",)
         self.sandbox = Sandbox(
-            writable=(self.workspace, *self._auxiliary_writable),
-            readonly=(*self._base_readonly, *readonly),
+            writable=() if read_only else (self.workspace, *self._auxiliary_writable),
+            readonly=readonly,
         )
         self.executor.set_working_directory(self.workspace)
 
@@ -206,6 +212,15 @@ class BenchmarkEnvironment:
     ) -> ShellExecution:
         if request.detach or not request.terminate_on_cancel:
             raise ValueError("Benchmark sandbox does not support detached processes")
+        if request.is_verification:
+            # Only the fixed public test runs in this separate, narrower sandbox.
+            # The policy has already seen its command, not a nested bwrap launcher.
+            if request.command != PUBLIC_TEST_COMMAND or request.cwd != self.cwd:
+                raise ValueError("Unexpected benchmark verification request")
+            command = self.sandbox.verification_command(
+                post_success_signal=self.verification_signal
+            )
+            return await self.executor.execute(replace(request, command=command, env=None))
 
         async def call_next(next_request: ShellExecutionRequest) -> ShellExecution:
             command = shlex.join(

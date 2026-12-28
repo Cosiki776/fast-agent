@@ -65,6 +65,11 @@ def read_only_shell_paths(command: object) -> tuple[str, ...] | None:
         words = shlex.split(command, posix=True)
     except ValueError:
         return None
+    return literal_read_paths(words)
+
+
+def literal_read_paths(words: list[str]) -> tuple[str, ...] | None:
+    """Match already-tokenized literal operands. The caller handles Shell syntax."""
     if not words:
         return None
     program, *args = words

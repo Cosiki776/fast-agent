@@ -220,7 +220,7 @@ class TransactionalRuntimeAssembler:
                 workspace.activate()
             # Recheck paths against the candidate after switching; approval has
             # already been obtained for the unchanged tool and arguments.
-            decision = policy.evaluate(request, effect)
+            decision = policy.evaluate(request)
             return decision.reason if decision.disposition is GovernanceDisposition.DENY else None
 
         run_events = SQLiteRunEventStore(event_store.path)

@@ -26,7 +26,6 @@ from fast_agent.transactional.benchmark import (
     task_manifest_sha256,
 )
 from fast_agent.transactional.budget import RunBudgetLimits, RunBudgetTracker
-from fast_agent.transactional.events import ToolResultStored
 from fast_agent.transactional.run_events import RunState
 from fast_agent.transactional.settings import (
     SemanticReducerVersion,
@@ -34,7 +33,6 @@ from fast_agent.transactional.settings import (
     ToolOutputStrategy,
     TransactionalProfile,
 )
-from fast_agent.transactional.storage.artifact_store import ArtifactId
 from fast_agent.types import RequestParams
 from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.utils.tool_names import is_shell_command_tool_name
@@ -47,7 +45,6 @@ if TYPE_CHECKING:
     from fast_agent.agents.tool_runner import ToolRunner
     from fast_agent.core.harness import HarnessSession
     from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
-    from fast_agent.transactional.assembly import TransactionalRuntime
     from fast_agent.transactional.benchmark import BenchmarkTaskManifest
 
 REPOSITORY_ROOT = Path(__file__).resolve().parents[2]
@@ -408,7 +405,7 @@ async def _execute_session(
                 encoding="utf-8",
             )
         controlled = _controlled_command_metrics(
-            observer.messages, task.controlled_command, runtime
+            observer.messages, task.controlled_command, result.profile
         )
         if controlled is not None:
             result.controlled_command_observed = controlled.observed
@@ -498,19 +495,21 @@ def _model_visible_tool_result_bytes(history: Sequence[PromptMessageExtended]) -
 def _controlled_command_metrics(
     history: Sequence[PromptMessageExtended],
     command: str | None,
-    runtime: TransactionalRuntime | None,
+    profile: TransactionalProfile,
 ) -> ControlledCommandMetrics | None:
     if command is None:
         return None
     matched = _find_controlled_result(history, command)
     if matched is None:
         return ControlledCommandMetrics(observed=False)
-    call_id, result = matched
+    _, result = matched
     visible_bytes = _serialized_result_bytes(result)
-    before_reducer_bytes = _tool_result_bytes_before_reducer(runtime, call_id, visible_bytes)
+    # Only baseline guarantees unchanged output. ToolResultReceived has no raw payload size.
     return ControlledCommandMetrics(
         observed=True,
-        tool_result_bytes_before_reducer=before_reducer_bytes,
+        tool_result_bytes_before_reducer=(
+            visible_bytes if profile is TransactionalProfile.BASELINE else None
+        ),
         model_visible_result_bytes=visible_bytes,
     )
 
@@ -534,21 +533,6 @@ def _find_controlled_result(
                 and call_id in results
             ):
                 return call_id, results[call_id]
-    return None
-
-
-def _tool_result_bytes_before_reducer(
-    runtime: TransactionalRuntime | None,
-    call_id: str,
-    visible_bytes: int,
-) -> int | None:
-    if runtime is None:
-        return visible_bytes
-    for item in runtime.event_store.events_for_run(runtime.run_id):
-        event = item.event
-        if isinstance(event, ToolResultStored) and str(event.tool_call_id) == call_id:
-            return runtime.artifact_store.metadata(ArtifactId(event.artifact_id)).byte_size
-    # A policy denial/aborted execution may have a visible result but no stored raw output.
     return None
 
 

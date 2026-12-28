@@ -77,6 +77,8 @@ class ShellExecutionRequest:
     terminate_on_cancel: bool = True
     detach: bool = False
     output_spool_path: str | None = None
+    # Set only by CompletionVerifier. Adapters may isolate verification from tool hooks.
+    is_verification: bool = False
 
     def __post_init__(self) -> None:
         if not self.terminate_on_cancel and not self.detach:

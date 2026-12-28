@@ -12,7 +12,6 @@ from mcp.types import CallToolRequest, CallToolRequestParams, TextContent
 from benchmarks.transactional import fault_tool
 from benchmarks.transactional import run_evaluation as runner
 from benchmarks.transactional.evaluation import Protocol, Trial, load_tasks, tree_hash
-from benchmarks.transactional.sandbox import PYTHON
 from fast_agent.config import get_settings, update_global_settings
 from fast_agent.constants import FAST_AGENT_ERROR_CHANNEL
 from fast_agent.llm.internal.passthrough import PassthroughLLM
@@ -29,6 +28,14 @@ if TYPE_CHECKING:
     from fast_agent.llm.request_params import RequestParams
 
 
+def _repair_command(task_id: str) -> str:
+    reference = runner.SUITE / task_id / "reference"
+    return " && ".join(
+        f"printf '%s' {shlex.quote(path.read_text())} > {shlex.quote(str(path.relative_to(reference)))}"
+        for path in sorted(reference.rglob("*.py"))
+    )
+
+
 @pytest.mark.integration
 @pytest.mark.asyncio
 @pytest.mark.parametrize("group", ["A", "B", "C", "D"])
@@ -40,16 +47,6 @@ async def test_real_harness_grades_candidate_even_after_provider_failure(
     provider_error: bool,
 ) -> None:
     task = next(task for task in load_tasks(runner.SUITE) if task.id == "batch-import")
-    patches = {
-        str(p.relative_to(runner.SUITE / task.id / "reference")): p.read_text()
-        for p in (runner.SUITE / task.id / "reference").rglob("*.py")
-    }
-    script = (
-        "from pathlib import Path; patches="
-        + repr(patches)
-        + "; "
-        + ("[Path(name).write_text(text) for name,text in patches.items()]")
-    )
     calls = 0
 
     async def scripted(
@@ -72,7 +69,7 @@ async def test_real_harness_grades_candidate_even_after_provider_failure(
                         method="tools/call",
                         params=CallToolRequestParams(
                             name="execute",
-                            arguments={"command": shlex.join([PYTHON, "-c", script])},
+                            arguments={"command": _repair_command(task.id)},
                         ),
                     )
                 },
@@ -134,18 +131,7 @@ async def test_fault_operation_through_harness_then_repair(
     task = next(task for task in load_tasks(runner.SUITE) if task.fault == scenario)
     output = tmp_path / "run"
     database = output / "controller" / "fault.sqlite"
-    command = fault_tool.generation_command(database, python=PYTHON)
-    patches = {
-        str(p.relative_to(runner.SUITE / task.id / "reference")): p.read_text()
-        for p in (runner.SUITE / task.id / "reference").rglob("*.py")
-    }
-    script = (
-        "from pathlib import Path; patches="
-        + repr(patches)
-        + "; "
-        + ("[Path(name).write_text(text) for name,text in patches.items()]")
-    )
-    repair = shlex.join([PYTHON, "-c", script]) + " && " + command
+    command = "generate-schema"
     calls = 0
 
     async def scripted(
@@ -167,9 +153,9 @@ async def test_fault_operation_through_harness_then_repair(
                 for message in multipart_messages
                 for result in (message.tool_results or {}).values()
             )
-        if calls >= 4:
+        if calls >= 5:
             return Prompt.assistant("done", stop_reason=LlmStopReason.END_TURN)
-        arguments = {"command": command if calls < 3 else repair}
+        arguments = {"command": _repair_command(task.id) if calls == 3 else command}
         parse_execute_arguments(arguments)
         return Prompt.assistant(
             "generate" if calls < 3 else "repair",

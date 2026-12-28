@@ -106,16 +106,24 @@ do not pool their counts or outcomes with this protocol as an unchanged experime
 
 ## Results and failure evidence
 
-Full's `coding-v4` application policy validates structured `path`, `cwd` and
-`working_directory` arguments, apply-patch paths, resource limits, explicit
-privilege escalation, unsupported Git metadata mutation, host-system mutation,
-credential paths and high-confidence remote/destructive commands. Recoverable
-local Git commands are allowed; external operations and selected medium-risk
-actions require approval. It does not
-interpret arbitrary Shell command text as paths: quoting, expansion, embedded
-programs and redirection make that unsuitable as a reliable security boundary.
-Filesystem confinement for arbitrary Shell requires a container or OS sandbox;
-the Run worktree isolates Git changes but does not provide that confinement.
+Full's `coding-v7` policy checks structured paths, patch targets, Shell limits
+and path-like arguments across all commands. A protected target or high-risk command
+in any recognized segment denies the entire call. Automatic admission requires
+a known local tool or a sequence of allowed Shell commands and arguments.
+Unlisted tools, external MCP calls, arbitrary scripts and unsupported Shell
+syntax need one approval. Unattended runs deny these calls. Only recognized
+network requests can obtain network access. The same rules cover verification.
+Test runners can execute project code. Use an OS sandbox for confinement.
+
+The 60-case scorecard retains the v6 labels. The v7 scan also checks search
+patterns and literal strings. It denies four benign cases involving `find`,
+`grep` and `echo`, so the complete-match check reports 56/60 and exits nonzero.
+Inline Python requires approval. The 12 direct
+command scenarios include four examples per decision and classify
+`git remote set-url` as an approval, consistent with the contract.
+Engineering trials expose the same `generate-schema` operation in each group.
+The benchmark adapter expands that exact command to the fixed generator inside
+Bubblewrap. The prompt no longer embeds absolute host paths.
 Record policy denials separately from Recovery and do not combine earlier runs
 with the changed policy as one frozen experiment.
 

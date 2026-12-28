@@ -6,6 +6,27 @@
 
 ## Context
 
+### Tool admission in the full profile
+
+The same policy checks local tools and fixed verification commands. It rejects
+invalid limits, protected paths and recognized high-risk operations first.
+For a Shell pipeline or command list, one such operation blocks the whole call.
+Automatic admission requires every segment to match an allowed command form.
+Examples include `git status`, `rg pattern src`, `pytest -q` and literal file
+writes such as `printf ok > result.txt`. Inline Python, arbitrary scripts,
+unrecognized tools and external MCP calls need single-use approval. Without an
+approver the gate denies the call. Approval of an unlisted command does not
+enable networking or disable the sandbox.
+
+Path checks cover structured arguments and patch targets. For Shell calls,
+the ZeroClaw-style scan checks path-like arguments in every segment, including
+unlisted commands, attached options and redirection targets. It skips URLs
+and leading environment assignments. Bare credential names and symlinks also
+receive local checks. The scan can reject quoted patterns such as
+`grep '../outside' README.md` because it cannot infer how a program uses a
+string. The sandbox enforces process access. Effect classification still guides
+workspace activation, checkpointing and recovery independently.
+
 ### Session workspace and explicit continuation
 
 `transactional.checkpoint_enabled` defaults to `true`. Setting it to `false`

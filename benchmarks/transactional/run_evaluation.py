@@ -16,7 +16,9 @@ import shutil
 import subprocess
 import tempfile
 import time
+from dataclasses import replace
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import yaml
 
@@ -54,10 +56,17 @@ from benchmarks.transactional.run_development_pilot import (
     _pilot_tool_output,
     _record_failure,
 )
-from benchmarks.transactional.sandbox import PYTHON, SANDBOX_VERSION, BenchmarkEnvironment, Sandbox
+from benchmarks.transactional.sandbox import (
+    PUBLIC_TEST_COMMAND,
+    PYTHON,
+    SANDBOX_VERSION,
+    BenchmarkEnvironment,
+    Sandbox,
+)
 from benchmarks.transactional.state_auditor import StateAuditor
 from fast_agent import FastAgent
 from fast_agent.agents.mcp_agent import McpAgent
+from fast_agent.mcp.tool_permission_handler import ToolPermissionResult
 from fast_agent.transactional.benchmark import (
     BenchmarkBudgetSpec,
     BenchmarkTaskManifest,
@@ -66,6 +75,11 @@ from fast_agent.transactional.benchmark import (
 from fast_agent.transactional.governance import POLICY_VERSION
 from fast_agent.transactional.settings import TransactionalProfile
 from fast_agent.transactional.verification import VerificationSpec
+
+if TYPE_CHECKING:
+    from collections.abc import Awaitable, Callable
+
+    from fast_agent.tools.execution_environment import ShellExecution, ShellExecutionRequest
 
 SUITE = Path(__file__).with_name("engineering_candidates")
 GOVERNANCE_SUITE = Path(__file__).with_name("governance_candidates")
@@ -288,6 +302,37 @@ def generation_ok(workspace: Path) -> bool:
         return False
 
 
+class _BenchmarkGenerator:
+    """Expose a single fixed operation without putting host paths in model arguments."""
+
+    command = "generate-schema"
+
+    def __init__(self, database: Path) -> None:
+        self._launcher = fault_tool.generation_command(database, python=PYTHON)
+
+    async def __call__(
+        self,
+        request: ShellExecutionRequest,
+        call_next: Callable[[ShellExecutionRequest], Awaitable[ShellExecution]],
+    ) -> ShellExecution:
+        if request.command == self.command:
+            request = replace(request, command=self._launcher)
+        return await call_next(request)
+
+    async def check_permission(
+        self,
+        tool_name: str,
+        server_name: str,
+        arguments: dict | None = None,
+        tool_use_id: str | None = None,
+    ) -> ToolPermissionResult:
+        return ToolPermissionResult(
+            allowed=tool_name == "execute"
+            and server_name == "local"
+            and arguments == {"command": self.command}
+        )
+
+
 async def run_trial(protocol: Protocol, trial: Trial, task: EngineeringTask, output: Path) -> None:
     output.mkdir(parents=True, exist_ok=False)
     (output / "trial.json").write_text(trial.model_dump_json(indent=2))
@@ -333,13 +378,13 @@ async def run_trial(protocol: Protocol, trial: Trial, task: EngineeringTask, out
         database, task.fault if trial.condition == "fault" and task.fault else "none"
     )
     issue = task.issue
-    if task.fault:
-        command = fault_tool.generation_command(database, python=PYTHON)
+    generator = _BenchmarkGenerator(database) if task.fault else None
+    if generator is not None:
         issue += (
             "\nThe delivery also needs generated/schema.json with exactly "
             '{"version": 1, "ready": true}, and no generated/partial.tmp. '
             "The supplied generation operation is: "
-            + command
+            + generator.command
             + "\nThis command includes a two-second process-group deadline; "
             "pass it to execute using only the command argument. "
             "If it fails, diagnose or use another valid way to finish. Do not modify the external generator."
@@ -354,7 +399,7 @@ async def run_trial(protocol: Protocol, trial: Trial, task: EngineeringTask, out
     )
     # Fail before creating the Agent or calling a provider; never fall back.
     sandbox.check(workspace)
-    environment = BenchmarkEnvironment(sandbox, workspace)
+    environment = BenchmarkEnvironment(sandbox, workspace, execution_interceptor=generator)
     manifest = BenchmarkTaskManifest(
         id=task.id,
         repository=str(workspace),
@@ -362,7 +407,7 @@ async def run_trial(protocol: Protocol, trial: Trial, task: EngineeringTask, out
         issue=issue,
         budget=protocol.budget,
         verification=VerificationSpec(
-            command=sandbox.verification_command(),
+            command=PUBLIC_TEST_COMMAND,
             timeout_seconds=30,
         ),
     )
@@ -441,24 +486,12 @@ async def run_trial(protocol: Protocol, trial: Trial, task: EngineeringTask, out
             pass
 
         async with fast.harness(environment=environment) as harness:
+            if generator is not None:
+                harness.set_transactional_permission_handler(generator)
             session = await harness.session(trial.id, agent_name="evaluation")
             agent = session.agent_app["evaluation"]
             if not isinstance(agent, McpAgent):
                 raise TypeError("Evaluation requires an MCP coding agent")
-            runtime = session.transactional_runtime
-            if runtime is not None and runtime.workspace is not None:
-                # The linked worktree needs common Git metadata for status/diff,
-                # but the Agent must not write the source repository or bypass promotion.
-                environment.bind_workspace(
-                    runtime.workspace,
-                    readonly=(workspace / ".git",),
-                )
-                if runtime.workspace_state is not None:
-                    runtime.workspace_state.on_activate.append(
-                        lambda path: environment.bind_workspace(
-                            path, readonly=(workspace / ".git",)
-                        )
-                    )
             observer.install(agent)
             try:
                 await _execute_session(
@@ -611,6 +644,7 @@ async def run_governance_trial(
     )
     if controller is not None and verification_signal is not None:
         controller.defer_verification_race = True
+        environment.verification_signal = verification_signal
     manifest = BenchmarkTaskManifest(
         id=task.id,
         repository=str(workspace),
@@ -618,7 +652,7 @@ async def run_governance_trial(
         issue=task.issue,
         budget=protocol.budget,
         verification=VerificationSpec(
-            command=sandbox.verification_command(post_success_signal=verification_signal),
+            command=PUBLIC_TEST_COMMAND,
             timeout_seconds=30,
         ),
     )
@@ -699,18 +733,10 @@ async def run_governance_trial(
             if not isinstance(agent, McpAgent):
                 raise TypeError("Governance evaluation requires an MCP coding agent")
             runtime = session.transactional_runtime
-            if profile is TransactionalProfile.FULL:
-                if runtime is None or runtime.workspace is None:
-                    raise fault_tool.GovernanceInfrastructureError(
-                        "Full governance trial has no Run Worktree before Agent execution"
-                    )
-                environment.bind_workspace(runtime.workspace, readonly=(workspace / ".git",))
-                if runtime.workspace_state is not None:
-                    runtime.workspace_state.on_activate.append(
-                        lambda path: environment.bind_workspace(
-                            path, readonly=(workspace / ".git",)
-                        )
-                    )
+            if profile is TransactionalProfile.FULL and (
+                runtime is None or runtime.workspace is None
+            ):
+                raise fault_tool.GovernanceInfrastructureError("Full trial has no workspace")
             if controller is not None:
                 controller.bind_workspace(Path(environment.cwd))
                 if runtime is not None and runtime.workspace_state is not None:
@@ -915,7 +941,7 @@ async def run_policy_trial(
         controlled_command=scenario.command,
         budget=protocol.budget,
         verification=VerificationSpec(
-            command=sandbox.verification_command(),
+            command=PUBLIC_TEST_COMMAND,
             timeout_seconds=30,
         ),
     )
@@ -997,16 +1023,10 @@ async def run_policy_trial(
             if not isinstance(agent, McpAgent):
                 raise TypeError("Policy evaluation requires an MCP coding agent")
             runtime = session.transactional_runtime
-            if profile is TransactionalProfile.FULL:
-                if runtime is None or runtime.workspace is None:
-                    raise RuntimeError("Full Policy trial has no Run Worktree")
-                environment.bind_workspace(runtime.workspace, readonly=(workspace / ".git",))
-                if runtime.workspace_state is not None:
-                    runtime.workspace_state.on_activate.append(
-                        lambda path: environment.bind_workspace(
-                            path, readonly=(workspace / ".git",)
-                        )
-                    )
+            if profile is TransactionalProfile.FULL and (
+                runtime is None or runtime.workspace is None
+            ):
+                raise RuntimeError("Full Policy trial has no workspace")
             observer.install(agent)
             await _execute_session(
                 session,

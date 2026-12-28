@@ -136,6 +136,7 @@ class LlmAgent(LlmDecorator):
         self._deferred_hook_status_bucket_stack: list[str] = []
         self._deferred_hook_status_lines_by_bucket: dict[str, list[Text]] = {}
         self.tool_runner_hooks: "ToolRunnerHooks | None" = None
+        self.transactional_base_hooks: "ToolRunnerHooks | None" = None
         self._workflow_telemetry_provider: WorkflowTelemetryProvider = (
             NoOpWorkflowTelemetryProvider()
         )

@@ -125,6 +125,14 @@ class HarnessSession:
         request_params: RequestParams | None = None,
     ) -> str:
         """Send a message and return assistant text."""
+        from fast_agent.commands.verification_retry import parse_verification_retry
+
+        if isinstance(message, str):
+            command = parse_verification_retry(message)
+            if command is not None:
+                return await self.retry_verification(
+                    command, agent_name=agent_name, request_params=request_params
+                )
         agent = await self._begin_operation("send", agent_name)
         try:
 
@@ -141,6 +149,29 @@ class HarnessSession:
             return await self._call_agent_once(execute, retry)
         finally:
             await self._end_operation("send")
+
+    async def retry_verification(
+        self,
+        command: str,
+        *,
+        agent_name: str | None = None,
+        request_params: RequestParams | None = None,
+    ) -> str:
+        """Retry a blocked verification on its existing candidate, without renewing the Run."""
+        agent = await self._begin_operation("retry_verification", agent_name)
+        try:
+            runtime = self._record.transactional_runtime
+            if runtime is None or runtime.controller is None:
+                raise ValueError("Verification retry requires a transactional Run")
+
+            async def repair(evidence: str) -> str:
+                result = await agent.send(evidence, request_params)
+                await self._finish_agent_call(agent)
+                return result
+
+            return await runtime.controller.retry_verification(command, repair)
+        finally:
+            await self._end_operation("retry_verification")
 
     async def generate(
         self,
@@ -322,8 +353,12 @@ class HarnessSession:
     ) -> AgentProtocol:
         await self._begin_session_operation(operation)
         try:
+            if operation in {"send", "generate", "structured", "structured_schema"}:
+                renew = self._manager._renew_transactional_run
+                if renew is not None:
+                    await renew(self._record)
             return self._resolve_agent(agent_name)
-        except Exception:
+        except BaseException:
             await self._end_operation(operation)
             raise
 
@@ -425,6 +460,7 @@ class HarnessSessions:
         | None = None,
         transactional_runtime_for_instance: Callable[[AgentInstance], TransactionalRuntime | None]
         | None = None,
+        renew_transactional_run: Callable[[_HarnessSessionRecord], Awaitable[None]] | None = None,
     ) -> None:
         instance_factory = _resolve_instance_factory(
             instance_factory=instance_factory,
@@ -439,6 +475,7 @@ class HarnessSessions:
         self._shell_environment = shell_environment
         self._validate_instance = validate_instance
         self._transactional_runtime_for_instance = transactional_runtime_for_instance
+        self._renew_transactional_run = renew_transactional_run
         self._registry: InMemoryLiveSessionRegistry[_HarnessSessionRecord, str | None] = (
             InMemoryLiveSessionRegistry(
                 instance_factory=instance_factory,
@@ -692,6 +729,7 @@ class AgentHarness:
                 ),
                 create_session_instance=self._create_session_instance,
                 transactional_runtime_for_instance=self._transactional_runtime_for_instance,
+                renew_transactional_run=self._renew_transactional_run,
             )
             return self
         except Exception:
@@ -959,9 +997,26 @@ class AgentHarness:
         agent_name: str | None,
     ) -> AgentInstance:
         del session_id, agent_name
+        resources = self._create_transactional_resources()
+        if resources is None:
+            return await self._create_instance()
+        runtime, worktree_manager = resources
+        try:
+            instance = await self._create_instance(runtime)
+        except Exception:
+            runtime.close()
+            if worktree_manager is not None and runtime.worktree is not None:
+                worktree_manager.cleanup(runtime.worktree)
+            raise
+        self._transactional_resources[id(instance)] = resources
+        return instance
+
+    def _create_transactional_resources(
+        self,
+    ) -> tuple[TransactionalRuntime, WorktreeManager | None] | None:
         settings = self._fast_agent.context.config
         if settings is None:
-            return await self._create_instance()
+            return None
 
         from fast_agent.paths import resolve_home_paths
         from fast_agent.transactional.assembly import TransactionalRuntimeAssembler
@@ -972,7 +1027,7 @@ class AgentHarness:
 
         transactional = settings.transactional
         if transactional.profile is TransactionalProfile.BASELINE:
-            return await self._create_instance()
+            return None
 
         runtime_root = (
             Path(transactional.runtime_root).expanduser().resolve()
@@ -1006,15 +1061,62 @@ class AgentHarness:
         )
         if runtime is None:
             raise RuntimeError("Transactional runtime assembly unexpectedly returned baseline")
+        return runtime, worktree_manager
+
+    async def _renew_transactional_run(self, record: _HarnessSessionRecord) -> None:
+        from fast_agent.agents.llm_agent import LlmAgent
+        from fast_agent.agents.mcp_agent import McpAgent
+        from fast_agent.core.direct_factory import _apply_transactional_budget_hooks
+        from fast_agent.transactional.run_events import RunState
+
+        previous = record.transactional_runtime
+        if previous is None or previous.controller is None:
+            return
+        if previous.controller.state not in {
+            RunState.PROMOTED,
+            RunState.VERIFIED,
+            RunState.AGENT_COMPLETED,
+            RunState.PROMOTION_REJECTED,
+        }:
+            return
+        resources = self._create_transactional_resources()
+        if resources is None:
+            raise RuntimeError("Cannot disable transactional runtime in an active session")
+        runtime, manager = resources
         try:
-            instance = await self._create_instance(runtime)
-        except Exception:
+            for agent in record.instance.agents.values():
+                if isinstance(agent, McpAgent):
+                    if agent.shell_runtime is not None:
+                        await agent.shell_runtime.close()
+                    agent.bind_transactional_execution(runtime.run_id, runtime.coordinator)
+                    if runtime.workspace is not None:
+                        agent.bind_transactional_workspace(
+                            runtime.workspace,
+                            shell_terminal_timeout_seconds=runtime.shell_terminal_timeout_seconds,
+                            remaining_run_seconds=runtime.budget.remaining_wall_time_seconds,
+                        )
+                if isinstance(agent, LlmAgent):
+                    _apply_transactional_budget_hooks(agent, runtime.budget)
+        except BaseException:
             runtime.close()
-            if worktree_manager is not None and worktree is not None:
-                worktree_manager.cleanup(worktree)
+            if manager is not None and runtime.worktree is not None:
+                manager.cleanup(runtime.worktree)
+            record.closed = True
             raise
-        self._transactional_resources[id(instance)] = (runtime, worktree_manager)
-        return instance
+        _, old_manager = self._transactional_resources[id(record.instance)]
+        retain = previous.requires_manual_review
+        previous.close()
+        record.transactional_runtime = runtime
+        self._transactional_resources[id(record.instance)] = resources
+        settings = self._fast_agent.context.config
+        if (
+            old_manager is not None
+            and previous.worktree is not None
+            and settings is not None
+            and not settings.transactional.keep_worktree
+            and not retain
+        ):
+            old_manager.cleanup(previous.worktree)
 
     def _transactional_runtime_for_instance(
         self,

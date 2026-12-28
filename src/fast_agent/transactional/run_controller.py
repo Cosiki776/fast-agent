@@ -9,11 +9,16 @@ from fast_agent.transactional.run_events import (
     RunAgentCompleted,
     RunFailed,
     RunState,
+    RunVerificationBlocked,
     RunVerificationFailed,
     RunVerificationStarted,
     RunVerified,
 )
-from fast_agent.transactional.verification import CompletionVerificationError
+from fast_agent.transactional.verification import (
+    CompletionVerificationError,
+    VerificationAdmissionError,
+    VerificationSpec,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -23,7 +28,7 @@ if TYPE_CHECKING:
     from fast_agent.transactional.checkpoint.promotion import PromotionResult
     from fast_agent.transactional.models import RunId
     from fast_agent.transactional.storage.run_event_store import SQLiteRunEventStore
-    from fast_agent.transactional.verification import CompletionVerifier, VerificationSpec
+    from fast_agent.transactional.verification import CompletionVerifier
 
 ResultT = TypeVar("ResultT")
 
@@ -49,6 +54,7 @@ class TransactionalCodingRun:
         verification_spec: VerificationSpec | None = None,
         workspace: Path | None = None,
         workspace_version: Callable[[], str] | None = None,
+        initial_workspace_version: str | None = None,
         promote: Callable[[str], PromotionResult] | None = None,
         create_verification_checkpoint: Callable[[], str] | None = None,
         restore_verification_checkpoint: Callable[[str], str] | None = None,
@@ -62,6 +68,7 @@ class TransactionalCodingRun:
         self._verification_spec = verification_spec
         self._workspace = workspace
         self._workspace_version = workspace_version
+        self._initial_workspace_version = initial_workspace_version
         self._promote = promote
         self._create_verification_checkpoint = create_verification_checkpoint
         self._restore_verification_checkpoint = restore_verification_checkpoint
@@ -71,6 +78,7 @@ class TransactionalCodingRun:
         return self._run_events.replay(self.run_id).state
 
     async def call_agent_once(self, call: Callable[[], Awaitable[ResultT]]) -> ResultT:
+        self._require_not_blocked()
         if self.state in {
             RunState.FAILED,
             RunState.VERIFIED,
@@ -83,7 +91,7 @@ class TransactionalCodingRun:
             )
         try:
             return await self._call_until_verified(call, None)
-        except (CompletionVerificationError, PromotionRejectedError):
+        except (CompletionVerificationError, PromotionRejectedError, VerificationAdmissionError):
             raise
         except Exception as exc:
             self.fail(f"agent turn failed: {type(exc).__name__}: {exc}")
@@ -94,6 +102,7 @@ class TransactionalCodingRun:
         call: Callable[[], Awaitable[ResultT]],
         retry: Callable[[str], Awaitable[ResultT]],
     ) -> ResultT:
+        self._require_not_blocked()
         if self.state in {
             RunState.FAILED,
             RunState.VERIFIED,
@@ -106,10 +115,53 @@ class TransactionalCodingRun:
             )
         try:
             return await self._call_until_verified(call, retry)
-        except PromotionRejectedError:
+        except (PromotionRejectedError, VerificationAdmissionError):
             raise
         except Exception as exc:
             self.fail(f"agent turn failed: {type(exc).__name__}: {exc}")
+            raise
+
+    def _require_not_blocked(self) -> None:
+        if self.state is RunState.VERIFICATION_BLOCKED:
+            raise VerificationAdmissionError(
+                "Verification is blocked; candidate edits are retained. "
+                "Use /tx-verify <command> to retry verification on this Worktree."
+            )
+
+    async def retry_verification(self, command: str, retry: Callable[[str], Awaitable[str]]) -> str:
+        """Explicit same-session retry; never call the model before verifying the candidate."""
+        if self.state is not RunState.VERIFICATION_BLOCKED:
+            raise ValueError("Verification retry requires a verification-blocked Run")
+        if not command.strip():
+            raise ValueError("A non-empty verification command is required")
+        previous = self._verification_spec
+        if previous is None:
+            raise ValueError("Verification retry requires an existing verification configuration")
+        self._verification_spec = VerificationSpec(
+            command=command,
+            timeout_seconds=previous.timeout_seconds,
+            max_evidence_bytes=previous.max_evidence_bytes,
+        )
+        self._budget.resume_after_user_input()
+        try:
+            if not self._budget.check_wall_time().allowed:
+                raise TransactionalRunTerminatedError(
+                    "Transactional run wall-time budget is exhausted"
+                )
+            try:
+                await self._verify_completion()
+            except CompletionVerificationError as exc:
+                evidence = exc.result.evidence
+
+                async def repair() -> str:
+                    return await retry(evidence)
+
+                return await self._call_until_verified(repair, retry)
+            return "Verification passed; delivery checks completed for the retained candidate."
+        except (VerificationAdmissionError, PromotionRejectedError):
+            raise
+        except Exception as exc:
+            self.fail(f"verification retry failed: {type(exc).__name__}: {exc}")
             raise
 
     async def _call_until_verified(
@@ -141,6 +193,18 @@ class TransactionalCodingRun:
             return result
 
     async def _verify_completion(self) -> None:
+        if (
+            self.state is not RunState.VERIFICATION_BLOCKED
+            and self._initial_workspace_version is not None
+            and self._workspace_version is not None
+            and self._workspace_version() == self._initial_workspace_version
+        ):
+            self._run_events.append(
+                RunAgentCompleted(
+                    run_id=self.run_id, workspace_version=self._initial_workspace_version
+                )
+            )
+            return
         if self._verification_spec is None:
             if self._promote is not None:
                 if self._workspace_version is None:
@@ -167,7 +231,17 @@ class TransactionalCodingRun:
                 command=self._verification_spec.command,
             )
         )
-        result = await self._verifier.verify(self._verification_spec, self._workspace)
+        try:
+            result = await self._verifier.verify(self._verification_spec, self._workspace)
+        except VerificationAdmissionError as exc:
+            self._run_events.append(RunVerificationBlocked(run_id=self.run_id, reason=str(exc)))
+            self._budget.pause_for_user_input()
+            raise VerificationAdmissionError(
+                f"{exc}\nCandidate retained at: {self._workspace}\n"
+                "Run is waiting for verification configuration. "
+                "Use /tx-verify <command> in this session; the replacement command "
+                "will be checked by Policy again."
+            ) from exc
         verified_version = self._workspace_version()
         workspace_changed = verified_version != candidate_version
         workspace_restored = False

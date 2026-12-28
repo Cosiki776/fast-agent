@@ -810,6 +810,9 @@ def _parse_shell_input(cmd_line: str) -> ShellCommand:
 
 def parse_special_input(text: str) -> str | CommandPayload:
     stripped = text.lstrip()
+    # Runtime-owned command: preserve shell arguments verbatim and bypass model prompting.
+    if stripped.split(maxsplit=1)[:1] == ["/tx-verify"]:
+        return text
     cmd_line = stripped.splitlines()[0] if stripped.startswith("/") else text
 
     if cmd_line and cmd_line.startswith("/"):

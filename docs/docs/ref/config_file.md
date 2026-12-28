@@ -68,6 +68,48 @@ The compatibility default is `baseline`. `reducer` enables durable evidence and 
 results; `full` additionally creates an isolated Git worktree with checkpoints and bounded
 recovery. Policy approval and final workspace promotion are separate stages.
 
+In `full`, a conversation session retains its Agent and message history across user turns.
+After completion or a rejected promotion, the next user turn starts a new transactional Run
+from the current source workspace, with a fresh Run ID, worktree and budget. Automatic
+verification retries stay in the same Run. A failed Run remains stopped and requires a new
+session; it is not automatically restarted when process termination may be uncertain.
+The optional `verification` command is reused only when a Run has actual managed-file changes
+relative to its starting Snapshot. Read-only turns and edits reverted to the starting content
+skip verification and promotion, and are recorded as Agent-completed, not verified. Existing
+user edits already included in the Snapshot do not trigger verification. Without the command,
+completion is recorded as Agent-completed rather than independently verified, and workspace
+consistency checks still apply before promotion.
+
+In Full, configured verification commands pass through the same coding Policy and
+context-bound approval gate as Agent Shell calls. Denied commands, declined approvals,
+or required approvals without a handler put the Run into `verification_blocked`, without
+executing the command or promoting changes. They are not test failures sent to the Agent.
+The candidate Worktree is retained, including when `keep_worktree` is false. In the same
+interactive CLI session, explicitly retry with `/tx-verify <replacement command>` (for
+example, `/tx-verify python -m pytest tests`). The Harness API equivalent is
+`await session.retry_verification(command)`. Ordinary conversation cannot resume a blocked
+Run. The replacement command is checked by Policy and approval again and applies only to
+this Run; it does not rewrite persistent configuration. It uses the existing verifier timeout
+and evidence limit. To change those limits, start a separately configured task.
+Retry verifies the retained candidate before calling the model. A test failure can then
+request Agent repair using the same Run and remaining call budgets. Waiting for user input
+does not consume the Run's elapsed-time budget. Waiting for tool or verifier approval is
+also excluded; timing resumes on approval, rejection, error or cancellation. Policy checks,
+execution and repair still consume time, and call counters are not reset. This does not
+extend an already running Shell's deadline or introduce a separate user-response timeout.
+Final promotion still checks the source workspace for concurrent changes.
+This is same-session continuation, not crash/restart recovery. Other fatal errors, including
+uncertain tool termination, remain terminal.
+The verification timeout must also respect `shell_terminal_timeout_seconds`.
+This application-level check does not sandbox code invoked by the command.
+
+Recovery `CONTINUE` returns the tool error to the Agent without rollback. This includes
+invalid arguments, ordinary tool Policy denials, repeated read failures, and repeated
+write failures without a Checkpoint. It does not authorize bypassing Policy or Run budgets.
+Recovery `ABORT` is terminal: budget exhaustion or workspace divergence records Run failure
+and propagates out of the tool loop, preventing further Agent repair and promotion.
+Exhausting the recovery-attempt budget also aborts; a failed checkpoint restore is terminal.
+
 ```yaml
 transactional:
   profile: baseline  # baseline | reducer | full

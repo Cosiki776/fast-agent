@@ -51,6 +51,10 @@ class ToolExecutionUncertainError(RuntimeError):
     """Fail-stop signal for a started tool that may still produce side effects."""
 
 
+class ToolExecutionAbortedError(RuntimeError):
+    """Terminal Run failure; must propagate through the tool loop without model retry."""
+
+
 @dataclass(slots=True)
 class _SingleUseToolCall:
     execute: ToolExecutor

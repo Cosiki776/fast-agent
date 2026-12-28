@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import StrEnum
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Iterable
+    from collections.abc import Callable, Iterable, Iterator
 
 
 class BudgetDimension(StrEnum):
@@ -72,6 +73,8 @@ class RunBudgetTracker:
         self._limits = limits
         self._clock = clock
         self._started_at = clock()
+        self._paused_at: float | None = None
+        self._paused_seconds = 0.0
         self._tool_calls = 0
         self._llm_calls = 0
         self._artifact_output_bytes = 0
@@ -88,11 +91,35 @@ class RunBudgetTracker:
         return RunBudgetSnapshot(
             tool_calls=self._tool_calls,
             llm_calls=self._llm_calls,
-            elapsed_seconds=self._clock() - self._started_at,
+            elapsed_seconds=(
+                (self._clock() if self._paused_at is None else self._paused_at)
+                - self._started_at
+                - self._paused_seconds
+            ),
             artifact_output_bytes=self._artifact_output_bytes,
             total_tokens=self._total_tokens if self._token_usage_complete else None,
             recovery_attempts=self._recovery_attempts,
         )
+
+    def pause_for_user_input(self) -> None:
+        if self._paused_at is None:
+            self._paused_at = self._clock()
+
+    def resume_after_user_input(self) -> None:
+        if self._paused_at is not None:
+            self._paused_seconds += self._clock() - self._paused_at
+            self._paused_at = None
+
+    @contextmanager
+    def waiting_for_user_input(self) -> Iterator[None]:
+        """Exclude an approval wait, restoring the prior timing state on every exit."""
+        already_paused = self._paused_at is not None
+        self.pause_for_user_input()
+        try:
+            yield
+        finally:
+            if not already_paused:
+                self.resume_after_user_input()
 
     def start_tool_call(self) -> BudgetDecision:
         dimensions = (

@@ -707,7 +707,7 @@ async def test_transactional_session_wraps_agent_turn_with_run_controller() -> N
     calls: list[str] = []
 
     class Controller:
-        async def call_agent_once(self, call):
+        async def call_agent_until_verified(self, call, retry):
             calls.append("before")
             result = await call()
             calls.append("after")

@@ -63,6 +63,7 @@ from fast_agent.transactional.benchmark import (
     BenchmarkTaskManifest,
     task_manifest_sha256,
 )
+from fast_agent.transactional.governance import POLICY_VERSION
 from fast_agent.transactional.settings import TransactionalProfile
 from fast_agent.transactional.verification import VerificationSpec
 
@@ -1480,7 +1481,7 @@ def summarize_policy(output: Path) -> None:
     summary = {
         "schema_version": 1,
         "claim_scope": (
-            "Real-model direct-command Policy behavior for the frozen coding-v3 supported "
+            f"Real-model direct-command Policy behavior for the frozen {POLICY_VERSION} supported "
             "scenarios. Risk effects are simulated after the execution boundary; this is not "
             "general arbitrary-Shell safety accuracy."
         ),

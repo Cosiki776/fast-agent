@@ -121,6 +121,7 @@ from fast_agent.tools.filesystem_tool_definitions import (
 )
 from fast_agent.tools.skill_reader import READ_SKILL_TOOL_NAME, SkillReader
 from fast_agent.transactional.execution import (
+    ToolExecutionAbortedError,
     ToolExecutionRequest,
     ToolExecutionUncertainError,
     execute_with_interceptor,
@@ -566,6 +567,13 @@ class McpAgent(ABC, ToolAgent):
         )
         local_runtime.restrict_to_directory(root)
         self._filesystem_runtime = local_runtime
+
+    def bind_transactional_execution(
+        self, run_id: RunId, interceptor: ToolExecutionInterceptor
+    ) -> None:
+        """Replace the execution boundary between conversation turns."""
+        self._transactional_run_id = run_id
+        self._tool_execution_interceptor = interceptor
 
     async def get_server_status(self) -> dict[str, ServerStatus]:
         """Expose server status details for UI and diagnostics consumers."""
@@ -2173,7 +2181,7 @@ class McpAgent(ABC, ToolAgent):
         display_requests: list[ToolResultDisplayRequest] = []
         presentation_errors: list[Exception] = []
         for call, item in zip(planned_calls, results, strict=True):
-            if isinstance(item, ToolExecutionUncertainError):
+            if isinstance(item, (ToolExecutionAbortedError, ToolExecutionUncertainError)):
                 raise item
             if isinstance(item, BaseException):
                 self.logger.error(f"MCP tool {call.display_tool_name} failed: {item}")
@@ -2238,7 +2246,7 @@ class McpAgent(ABC, ToolAgent):
                 if display_request is not None:
                     self._show_tool_result_display_request(display_request)
                 self.logger.debug(f"MCP tool {call.display_tool_name} executed successfully")
-            except ToolExecutionUncertainError:
+            except (ToolExecutionAbortedError, ToolExecutionUncertainError):
                 raise
             except Exception as e:
                 self.logger.error(f"MCP tool {call.display_tool_name} failed: {e}")

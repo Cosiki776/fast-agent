@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import dataclass
 from enum import StrEnum
@@ -20,10 +21,11 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from fast_agent.mcp.tool_permission_handler import ToolPermissionHandler
+    from fast_agent.transactional.budget import RunBudgetTracker
     from fast_agent.transactional.execution import ToolExecutionRequest
 
 
-POLICY_VERSION = "coding-v3"
+POLICY_VERSION = "coding-v4"
 
 _PATH_ARGUMENTS = ("path", "cwd", "working_directory")
 _PATCH_PATH = re.compile(r"^\*\*\* (?:Add|Delete|Update) File: (.+)$", re.MULTILINE)
@@ -32,30 +34,87 @@ _SHELL_PRIVILEGE_ESCALATION = re.compile(
     r"(?:^|[;&|]\s*)(?:\S*/)?(?:sudo|doas|pkexec|su)(?:\s|$)",
     re.IGNORECASE,
 )
-_SHELL_HARD_DENIES = (
+_SHELL_DESTRUCTIVE_EXTERNAL_DENIES = (
     re.compile(
-        r"(?:^|[;&|]\s*)git\s+push\b[^;&|]*"
+        r"(?:^|[;&|]\s*)(?:\S*/)?git\s+push\b[^;&|]*"
         r"(?:"
         r"\s(?:-f|--force(?:-with-lease|-if-includes)?|--mirror|--delete|--prune)(?:[=\s]|$)|"
         r"\s[+:]\S+"
         r")",
         re.IGNORECASE,
     ),
-    re.compile(r"(?:^|[;&|]\s*)git\s+update-ref(?:\s|$)", re.IGNORECASE),
+    re.compile(r"(?:^|[;&|]\s*)(?:\S*/)?git\s+update-ref(?:\s|$)", re.IGNORECASE),
+    re.compile(r"(?:^|[;&|]\s*)(?:\S*/)?terraform\s+destroy(?:\s|$)", re.IGNORECASE),
     re.compile(
-        r"(?:^|[;&|]\s*)git\s+remote\s+(?:add|remove|rename|set-url)(?:\s|$)", re.IGNORECASE
-    ),
-    re.compile(
-        r"(?:^|[;&|]\s*)(?:terraform\s+destroy|kubectl\s+delete)(?:\s|$)",
+        r"(?:^|[;&|]\s*)(?:\S*/)?kubectl\s+delete\b[^;&|]*\b(?:"
+        r"namespaces?|ns|customresourcedefinitions?|crds?|"
+        r"persistentvolumes?|pvs?|clusterroles?|clusterrolebindings?|nodes?"
+        r")(?:[./\s]|$)",
         re.IGNORECASE,
     ),
 )
+_SHELL_UNSUPPORTED_GIT_MUTATIONS = (
+    re.compile(
+        r"(?:^|[;&|]\s*)(?:\S*/)?git\s+"
+        r"(?:commit|checkout|switch|merge|rebase|reset|cherry-pick|revert|am|stash)"
+        r"(?:\s|$)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:^|[;&|]\s*)(?:\S*/)?git\s+(?:branch|tag)\s+(?!-)[^;&|]+",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:^|[;&|]\s*)(?:\S*/)?git\s+branch\b[^;&|]*\s"
+        r"(?:-d|-D|-m|-M|-c|-C|-f|-u|--delete|--move|--copy|--force|"
+        r"--create-reflog|--edit-description|--set-upstream-to|--unset-upstream)"
+        r"(?:[=\s]|$)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:^|[;&|]\s*)(?:\S*/)?git\s+tag\b[^;&|]*\s"
+        r"(?:-a|-d|-f|-s|-u|--delete|--force|--annotate|--sign)"
+        r"(?:[=\s]|$)",
+        re.IGNORECASE,
+    ),
+)
+_SHELL_HOST_MUTATION_DENIES = (
+    re.compile(
+        r"(?:^|[;&|]\s*)(?:\S*/)?(?:mount|umount|dd|fdisk|parted|"
+        r"mkfs(?:\.\S+)?|modprobe|insmod|rmmod|at)(?:\s|$)",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:^|[;&|]\s*)(?:\S*/)?systemctl\b[^;&|]*\b(?:enable|disable|start|stop|"
+        r"restart|reload|mask|unmask|daemon-reload|edit|set-default|isolate)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:^|[;&|]\s*)(?:\S*/)?service\b[^;&|]*\b(?:start|stop|restart|reload)\b",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?:^|[;&|]\s*)(?:\S*/)?launchctl\s+(?:bootstrap|bootout|load|unload|"
+        r"start|stop|kickstart|enable|disable|remove)(?:\s|$)",
+        re.IGNORECASE,
+    ),
+    re.compile(r"(?:^|[;&|]\s*)(?:\S*/)?crontab\s+(?:-e|-r|[^-\s])", re.IGNORECASE),
+)
+_SHELL_CLOUD_METADATA_ACCESS = re.compile(
+    r"(?:^|[;&|]\s*)(?:\S*/)?(?:curl|wget|nc|ncat)\b[^;&|]*"
+    r"(?:169\.254\.169\.254|100\.100\.100\.200|metadata\.google\.internal)",
+    re.IGNORECASE,
+)
 _SHELL_APPROVAL_COMMAND = re.compile(
-    r"(?:^|[;&|]\s*)(?:"
+    r"(?:^|[;&|]\s*)(?:\S*/)?(?:"
     r"git\s+push|"
+    r"git\s+remote\s+(?:add|remove|rename|set-url)|"
     r"gh\s+pr\s+(?:create|close|merge|reopen)|"
     r"(?:npm|pnpm|yarn|cargo|docker)\s+(?:publish|push)|"
-    r"twine\s+upload|terraform\s+apply|kubectl\s+apply|"
+    r"(?:npm|pnpm)\s+(?:install|i|add)\b[^;&|]*"
+    r"(?:\s-g|\s--global)(?:[=\s]|$)[^;&|]*|"
+    r"yarn\s+global\s+add|pipx\s+install|uv\s+tool\s+install|"
+    r"twine\s+upload|terraform\s+apply|kubectl\s+(?:apply|delete)|"
     r"curl|wget|ssh|scp|rsync|nc|ncat|sftp|ftp"
     r")(?:\s|$)",
     re.IGNORECASE,
@@ -205,7 +264,15 @@ class CodingToolPolicy:
         normalized = " ".join(command.split())
         if _SHELL_PRIVILEGE_ESCALATION.search(normalized):
             return GovernanceDecision.deny("privilege escalation command is forbidden")
-        if any(pattern.search(normalized) for pattern in _SHELL_HARD_DENIES):
+        if any(pattern.search(normalized) for pattern in _SHELL_UNSUPPORTED_GIT_MUTATIONS):
+            return GovernanceDecision.deny(
+                "Git HEAD or shared reference mutation is not transactionally recoverable"
+            )
+        if any(pattern.search(normalized) for pattern in _SHELL_HOST_MUTATION_DENIES):
+            return GovernanceDecision.deny("host system mutation command is forbidden")
+        if _SHELL_CLOUD_METADATA_ACCESS.search(normalized):
+            return GovernanceDecision.deny("cloud metadata access is forbidden")
+        if any(pattern.search(normalized) for pattern in _SHELL_DESTRUCTIVE_EXTERNAL_DENIES):
             return GovernanceDecision.deny("destructive remote command is forbidden")
         if _SHELL_APPROVAL_COMMAND.search(normalized):
             return GovernanceDecision.require_approval(
@@ -223,10 +290,12 @@ class CodingToolGovernanceGate:
         *,
         current_workspace_version: Callable[[], str] | None = None,
         permission_handler: ToolPermissionHandler | None = None,
+        run_budget: RunBudgetTracker | None = None,
     ) -> None:
         self._policy = policy
         self._current_workspace_version = current_workspace_version
         self._permission_handler = permission_handler
+        self._run_budget = run_budget
 
     async def evaluate(
         self,
@@ -242,12 +311,18 @@ class CodingToolGovernanceGate:
 
         try:
             binding = self._approval_binding(request)
-            permission = await self._permission_handler.check_permission(
-                tool_name=request.tool_name,
-                server_name=request.server_name or "local",
-                arguments=deepcopy(request.arguments),
-                tool_use_id=str(request.tool_call_id),
+            wait = (
+                self._run_budget.waiting_for_user_input()
+                if self._run_budget is not None
+                else nullcontext()
             )
+            with wait:
+                permission = await self._permission_handler.check_permission(
+                    tool_name=request.tool_name,
+                    server_name=request.server_name or "local",
+                    arguments=deepcopy(request.arguments),
+                    tool_use_id=str(request.tool_call_id),
+                )
         except Exception as exc:
             return GovernanceDecision.deny(f"approval request failed: {exc}")
 

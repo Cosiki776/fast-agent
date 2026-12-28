@@ -25,6 +25,7 @@ from fast_agent.transactional.events import (
     ToolResultStored,
 )
 from fast_agent.transactional.execution import (
+    ToolExecutionAbortedError,
     ToolExecutionOutcome,
     ToolExecutionRequest,
     ToolExecutionUncertainError,
@@ -263,6 +264,43 @@ async def test_uncertain_tool_outcome_fails_run_without_restore(tmp_path: Path) 
     ]
     run_events.close()
     event_store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("status", ["budget_exhausted", "workspace_divergence", "failed"])
+async def test_recovery_abort_is_terminal_and_preserves_error_evidence(
+    tmp_path: Path, status: str
+) -> None:
+    run_events = SQLiteRunEventStore(tmp_path / "events.sqlite3")
+    run_events.append(RunStarted(run_id=RUN_ID, profile="full"))
+    coordinator, event_store, artifacts = _coordinator(
+        tmp_path,
+        recovery_controller=RecoveryController(
+            run_budget=RunBudgetTracker(RunBudgetLimits(max_recovery_attempts=0))
+        ),
+        run_event_store=run_events,
+    )
+
+    async def call_next() -> ToolExecutionOutcome:
+        return ToolExecutionOutcome(
+            result=CallToolResult(
+                content=[TextContent(type="text", text="failure evidence")],
+                structured_content={"status": status},
+                is_error=True,
+            )
+        )
+
+    try:
+        with pytest.raises(ToolExecutionAbortedError):
+            await coordinator.coordinate(_request("read_text_file"), call_next)
+        events = _events(event_store)
+        assert events[-1].kind is ToolEventKind.FAILED
+        stored = next(event for event in events if isinstance(event, ToolResultStored))
+        assert b"failure evidence" in artifacts.read(ArtifactId(stored.artifact_id))
+        assert list(run_events.events_for_run(RUN_ID))[-1].event.kind is RunEventKind.FAILED
+    finally:
+        run_events.close()
+        event_store.close()
 
 
 def test_effect_classifier_uses_explicit_first_phase_rules() -> None:
@@ -511,21 +549,16 @@ async def test_restore_mismatch_stops_with_workspace_divergence(tmp_path: Path) 
         return ToolExecutionOutcome(result=_result("same assertion failed", is_error=True))
 
     await coordinator.coordinate(_request(), call_next)
-    outcome = await coordinator.coordinate(
-        ToolExecutionRequest(
-            run_id=RUN_ID,
-            tool_call_id=ToolCallId("call-2"),
-            tool_name="write_text_file",
-            arguments={},
-        ),
-        call_next,
-    )
-
-    assert outcome.result.structured_content == {
-        "status": "workspace_divergence",
-        "error_type": "RuntimeError",
-        "message": "hash mismatch",
-    }
+    with pytest.raises(ToolExecutionAbortedError, match="workspace divergence: hash mismatch"):
+        await coordinator.coordinate(
+            ToolExecutionRequest(
+                run_id=RUN_ID,
+                tool_call_id=ToolCallId("call-2"),
+                tool_name="write_text_file",
+                arguments={},
+            ),
+            call_next,
+        )
     assert [
         item.event.kind
         for item in event_store.events_for_transaction(TransactionId("transaction-2"))

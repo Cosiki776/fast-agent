@@ -23,7 +23,7 @@ from fast_agent.transactional.settings import (
     TransactionalProfile,
     TransactionalSettings,
 )
-from fast_agent.transactional.verification import VerificationSpec
+from fast_agent.transactional.verification import VerificationAdmissionError, VerificationSpec
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -72,6 +72,91 @@ def test_baseline_assembles_no_transactional_components(tmp_path: Path) -> None:
 
     assert assembler.assemble(run_id=RunId("baseline")) is None
     assert not runtime_root.exists()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("command", "approval", "allowed", "approval_calls"),
+    [
+        ("true", "missing", True, 0),
+        ("sudo() { :; }; sudo true", "allow", False, 0),
+        ("curl() { :; }; curl", "missing", False, 0),
+        ("curl() { :; }; curl", "deny", False, 1),
+        ("curl() { :; }; curl", "allow", True, 1),
+        ("curl() { :; }; curl", "changed", False, 1),
+    ],
+)
+async def test_verification_admission_controls_execution_and_delivery(
+    tmp_path: Path, command: str, approval: str, allowed: bool, approval_calls: int
+) -> None:
+    repository = _repository(tmp_path)
+    run_id = RunId("verification-admission")
+    snapshots = WorkspaceSnapshotManager(repository, tmp_path / "snapshots")
+    snapshot = snapshots.capture()
+    manager = WorktreeManager(repository, tmp_path / "worktrees")
+    worktree = manager.create(run_id, baseline=snapshot.base_commit)
+    snapshots.materialize(snapshot, worktree)
+
+    class Handler(_AllowOnceHandler):
+        async def check_permission(
+            self,
+            tool_name: str,
+            server_name: str,
+            arguments: dict | None = None,
+            tool_use_id: str | None = None,
+        ) -> ToolPermissionResult:
+            self.calls += 1
+            assert tool_name == "execute"
+            assert arguments is not None
+            assert arguments["cwd"] == str(worktree.worktree_path)
+            if approval == "changed":
+                (worktree.worktree_path / "tracked.txt").write_text("changed during approval")
+            return ToolPermissionResult(allowed=approval != "deny")
+
+    handler = Handler()
+    runtime = TransactionalRuntimeAssembler(
+        TransactionalSettings(
+            profile=TransactionalProfile.FULL,
+            verification=VerificationSpec(
+                # Shell functions make even an admission regression harmless: no sudo/network.
+                command=f"touch verifier-ran; {command}",
+                timeout_seconds=5,
+            ),
+        ),
+        tmp_path / "runtime",
+    ).assemble(
+        run_id=run_id,
+        worktree=worktree,
+        snapshot_manager=snapshots,
+        snapshot=snapshot,
+        permission_handler=None if approval == "missing" else handler,
+    )
+    assert runtime is not None
+    assert runtime.controller is not None
+
+    async def finish() -> str:
+        (worktree.worktree_path / "result.txt").write_text("done")
+        return "done"
+
+    async def retry(evidence: str) -> str:
+        pytest.fail(f"Admission failure must not request code repair: {evidence}")
+
+    try:
+        if allowed:
+            assert await runtime.controller.call_agent_until_verified(finish, retry) == "done"
+            assert runtime.controller.state is RunState.PROMOTED
+            assert (repository / "result.txt").read_text() == "done"
+        else:
+            with pytest.raises(VerificationAdmissionError, match="refused by policy"):
+                await runtime.controller.call_agent_until_verified(finish, retry)
+            assert runtime.controller.state is RunState.VERIFICATION_BLOCKED
+            assert not (worktree.worktree_path / "verifier-ran").exists()
+            assert not (repository / "result.txt").exists()
+            assert (repository / "tracked.txt").read_text() == "baseline\n"
+        assert handler.calls == approval_calls
+    finally:
+        runtime.close()
+        manager.cleanup(worktree)
 
 
 def test_reducer_profile_omits_worktree_and_recovery(tmp_path: Path) -> None:

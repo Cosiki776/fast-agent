@@ -18,6 +18,7 @@ from fast_agent.transactional.run_events import (
     RunRecovered,
     RunRecoveryStarted,
     RunStarted,
+    RunVerificationBlocked,
     RunVerificationFailed,
     RunVerificationStarted,
     RunVerified,
@@ -170,6 +171,8 @@ def _stored_event(row: sqlite3.Row) -> StoredRunEvent:
             stdout_artifact_id=_required_string(payload, "stdout_artifact_id"),
             stderr_artifact_id=_required_string(payload, "stderr_artifact_id"),
         )
+    elif kind is RunEventKind.VERIFICATION_BLOCKED:
+        event = RunVerificationBlocked(**fields, reason=_required_string(payload, "reason"))
     elif kind is RunEventKind.VERIFIED:
         event = RunVerified(
             **fields,

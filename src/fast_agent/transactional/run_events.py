@@ -15,6 +15,7 @@ class RunEventKind(StrEnum):
     RECOVERED = "run.recovered"
     VERIFICATION_STARTED = "run.verification_started"
     VERIFICATION_FAILED = "run.verification_failed"
+    VERIFICATION_BLOCKED = "run.verification_blocked"
     VERIFIED = "run.verified"
     AGENT_COMPLETED = "run.agent_completed"
     PROMOTION_APPLIED = "promotion.applied"
@@ -27,6 +28,7 @@ class RunState(StrEnum):
     RECOVERING = "recovering"
     VERIFYING = "verifying"
     VERIFICATION_FAILED = "verification_failed"
+    VERIFICATION_BLOCKED = "verification_blocked"
     VERIFIED = "verified"
     AGENT_COMPLETED = "agent_completed"
     PROMOTED = "promoted"
@@ -79,6 +81,12 @@ class RunVerificationFailed(RunEventBase):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
+class RunVerificationBlocked(RunEventBase):
+    kind: ClassVar[RunEventKind] = RunEventKind.VERIFICATION_BLOCKED
+    reason: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
 class RunVerified(RunEventBase):
     kind: ClassVar[RunEventKind] = RunEventKind.VERIFIED
     workspace_version: str
@@ -88,7 +96,7 @@ class RunVerified(RunEventBase):
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class RunAgentCompleted(RunEventBase):
-    """Agent finished without an independent verification command."""
+    """Agent finished without independent verification (unconfigured or no changes)."""
 
     kind: ClassVar[RunEventKind] = RunEventKind.AGENT_COMPLETED
     workspace_version: str
@@ -120,6 +128,7 @@ type RunEvent = (
     | RunRecovered
     | RunVerificationStarted
     | RunVerificationFailed
+    | RunVerificationBlocked
     | RunVerified
     | RunAgentCompleted
     | PromotionApplied
@@ -154,9 +163,17 @@ def replay_run(events: list[RunEvent]) -> RunProjection:
                 raise ValueError("run.recovered requires an active recovery")
             state = RunState.ACTIVE
         elif isinstance(event, RunVerificationStarted):
-            if state not in {RunState.ACTIVE, RunState.VERIFICATION_FAILED}:
+            if state not in {
+                RunState.ACTIVE,
+                RunState.VERIFICATION_FAILED,
+                RunState.VERIFICATION_BLOCKED,
+            }:
                 raise ValueError("Verification can only start from an active run")
             state = RunState.VERIFYING
+        elif isinstance(event, RunVerificationBlocked):
+            if state is not RunState.VERIFYING:
+                raise ValueError("run.verification_blocked requires active verification")
+            state = RunState.VERIFICATION_BLOCKED
         elif isinstance(event, RunVerificationFailed):
             if state is not RunState.VERIFYING:
                 raise ValueError("run.verification_failed requires active verification")
@@ -166,7 +183,7 @@ def replay_run(events: list[RunEvent]) -> RunProjection:
                 raise ValueError("run.verified requires active verification")
             state = RunState.VERIFIED
         elif isinstance(event, RunAgentCompleted):
-            if state is not RunState.ACTIVE:
+            if state not in {RunState.ACTIVE, RunState.VERIFICATION_FAILED}:
                 raise ValueError("run.agent_completed requires an active run")
             state = RunState.AGENT_COMPLETED
         elif isinstance(event, PromotionApplied):

@@ -51,6 +51,9 @@ def _dirty_source(tmp_path: Path) -> Path:
     (root / "untracked.txt").write_text("local addition\n", encoding="utf-8")
     (root / ".env").write_text("TOKEN=secret\n", encoding="utf-8")
     (root / "private.pem").write_text("private key\n", encoding="utf-8")
+    (root / ".npmrc").write_text("//registry.example.test/:_authToken=secret\n", encoding="utf-8")
+    (root / ".kube").mkdir()
+    (root / ".kube" / "config").write_text("token: secret\n", encoding="utf-8")
     return root
 
 
@@ -74,7 +77,9 @@ def test_snapshot_materializes_dirty_workspace_without_touching_source(tmp_path:
     assert (root / "untracked.txt").read_text(encoding="utf-8") == "local addition\n"
     assert not (root / ".env").exists()
     assert not (root / "private.pem").exists()
-    assert set(snapshot.excluded_paths) == {".env", "private.pem"}
+    assert not (root / ".npmrc").exists()
+    assert not (root / ".kube" / "config").exists()
+    assert set(snapshot.excluded_paths) == {".env", ".kube/config", ".npmrc", "private.pem"}
     assert _git(source, "status", "--short") == source_status
 
 

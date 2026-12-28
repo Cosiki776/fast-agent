@@ -17,6 +17,7 @@ from fast_agent.agents.mcp_agent import McpAgent
 from fast_agent.agents.mcp_tool_planning import McpToolRoute, PlannedMcpToolCall
 from fast_agent.context import Context
 from fast_agent.transactional.execution import (
+    ToolExecutionAbortedError,
     ToolExecutionOutcome,
     ToolExecutionUncertainError,
 )
@@ -234,6 +235,26 @@ async def test_parallel_summary_rethrows_uncertain_tool_outcome() -> None:
         await agent.run_tools(_tool_request())
 
     await agent._aggregator.close()
+
+
+@pytest.mark.asyncio
+async def test_abort_stops_remaining_transactional_tool_calls() -> None:
+    calls: list[str] = []
+
+    async def interceptor(
+        request: ToolExecutionRequest, call_next: ToolCallNext
+    ) -> ToolExecutionOutcome:
+        calls.append(str(request.tool_call_id))
+        raise ToolExecutionAbortedError("recovery aborted")
+
+    agent, shell = _agent(interceptor=interceptor)
+    try:
+        with pytest.raises(ToolExecutionAbortedError, match="recovery aborted"):
+            await agent.run_tools(_tool_request())
+        assert calls == ["call-1"]
+        assert shell.calls == []
+    finally:
+        await agent._aggregator.close()
 
 
 @pytest.mark.asyncio

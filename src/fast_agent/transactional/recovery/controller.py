@@ -20,6 +20,8 @@ if TYPE_CHECKING:
 
 
 class RecoveryAction(StrEnum):
+    """CONTINUE returns control to the Agent; ABORT requires terminating the Run."""
+
     CONTINUE = "continue"
     RETRY_READ = "retry_read"
     ROLLBACK_REPLAN = "rollback_replan"
@@ -78,17 +80,19 @@ class RecoveryController:
         if checkpoint_id is not None:
             self._first_checkpoints.setdefault(failure.signature, checkpoint_id)
 
+        if failure.kind in {FailureKind.VALIDATION, FailureKind.POLICY_DENIED}:
+            return RecoveryDecision(RecoveryAction.CONTINUE, failure, count)
+
         if failure.kind in {
             FailureKind.BUDGET_EXHAUSTED,
-            FailureKind.POLICY_DENIED,
-            FailureKind.VALIDATION,
             FailureKind.WORKSPACE_DIVERGENCE,
         }:
             return RecoveryDecision(RecoveryAction.ABORT, failure, count)
 
         if effect is ToolEffect.READ:
             if count >= self._repeated_failure_threshold:
-                return RecoveryDecision(RecoveryAction.ABORT, failure, count)
+                # Stop suggesting read retries; the Agent may adjust its approach.
+                return RecoveryDecision(RecoveryAction.CONTINUE, failure, count)
             if not self._start_recovery():
                 return RecoveryDecision(
                     RecoveryAction.ABORT,
@@ -102,7 +106,7 @@ class RecoveryController:
         if count < self._repeated_failure_threshold:
             return RecoveryDecision(RecoveryAction.CONTINUE, failure, count)
         if stable_checkpoint is None:
-            return RecoveryDecision(RecoveryAction.ABORT, failure, count)
+            return RecoveryDecision(RecoveryAction.CONTINUE, failure, count)
         if not self._start_recovery():
             return RecoveryDecision(
                 RecoveryAction.ABORT,

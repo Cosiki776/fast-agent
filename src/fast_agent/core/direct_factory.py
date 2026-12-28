@@ -715,7 +715,10 @@ def _apply_transactional_budget_hooks(agent: LlmAgent, budget: "RunBudgetTracker
     from fast_agent.agents.tool_runner import ToolRunnerHooks
     from fast_agent.transactional.run_controller import TransactionalRunTerminatedError
 
-    existing = agent.tool_runner_hooks or ToolRunnerHooks()
+    existing = agent.transactional_base_hooks
+    if existing is None:
+        existing = agent.tool_runner_hooks or ToolRunnerHooks()
+        agent.transactional_base_hooks = existing
     last_total = (
         agent.usage_accumulator.summary.total if agent.usage_accumulator is not None else None
     )

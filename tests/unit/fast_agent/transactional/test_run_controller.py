@@ -104,7 +104,10 @@ async def test_controller_verifies_completion_and_allows_retry_after_failure(
 
 
 @pytest.mark.asyncio
-async def test_controller_returns_verifier_evidence_to_agent_before_retry(tmp_path: Path) -> None:
+@pytest.mark.parametrize("revert_changes", [False, True])
+async def test_controller_returns_verifier_evidence_to_agent_before_retry(
+    tmp_path: Path, revert_changes: bool
+) -> None:
     run_id = RunId("run-feedback")
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -114,6 +117,7 @@ async def test_controller_returns_verifier_evidence_to_agent_before_retry(tmp_pa
         FileArtifactStore(tmp_path / "artifacts"),
     )
     feedback: list[str] = []
+    version = "changed"
     with SQLiteRunEventStore(tmp_path / "events.sqlite3") as events:
         events.append(RunStarted(run_id=run_id, profile="full"))
         controller = TransactionalCodingRun(
@@ -126,15 +130,20 @@ async def test_controller_returns_verifier_evidence_to_agent_before_retry(tmp_pa
                 timeout_seconds=5,
             ),
             workspace=workspace,
-            workspace_version=lambda: "version-1",
+            workspace_version=lambda: version,
+            initial_workspace_version="initial",
         )
 
         async def initial_call() -> str:
             return "incorrect completion"
 
         async def retry(evidence: str) -> str:
+            nonlocal version
             feedback.append(evidence)
-            workspace.joinpath("complete").touch()
+            if revert_changes:
+                version = "initial"
+            else:
+                workspace.joinpath("complete").touch()
             return "corrected completion"
 
         result = await controller.call_agent_until_verified(initial_call, retry)
@@ -142,4 +151,6 @@ async def test_controller_returns_verifier_evidence_to_agent_before_retry(tmp_pa
         assert result == "corrected completion"
         assert len(feedback) == 1
         assert "Completion verification failed" in feedback[0]
-        assert controller.state is RunState.VERIFIED
+        assert controller.state is (
+            RunState.AGENT_COMPLETED if revert_changes else RunState.VERIFIED
+        )

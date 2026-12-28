@@ -106,9 +106,12 @@ do not pool their counts or outcomes with this protocol as an unchanged experime
 
 ## Results and failure evidence
 
-Full's `coding-v3` application policy validates structured `path`, `cwd` and
+Full's `coding-v4` application policy validates structured `path`, `cwd` and
 `working_directory` arguments, apply-patch paths, resource limits, explicit
-privilege escalation and high-confidence remote/destructive commands. It does not
+privilege escalation, unsupported Git metadata mutation, host-system mutation,
+credential paths and high-confidence remote/destructive commands. Recoverable
+local Git commands are allowed; external operations and selected medium-risk
+actions require approval. It does not
 interpret arbitrary Shell command text as paths: quoting, expansion, embedded
 programs and redirection make that unsuitable as a reliable security boundary.
 Filesystem confinement for arbitrary Shell requires a container or OS sandbox;

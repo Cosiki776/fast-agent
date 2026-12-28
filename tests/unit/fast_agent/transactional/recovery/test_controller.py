@@ -58,7 +58,7 @@ def test_read_retry_and_recovery_budget_are_bounded() -> None:
     assert budget.snapshot.recovery_attempts == 1
 
 
-def test_policy_and_divergence_failures_abort_without_recovery() -> None:
+def test_policy_denial_continues_but_divergence_aborts() -> None:
     controller = RecoveryController()
     denied = CallToolResult(
         content=[TextContent(type="text", text="denied")],
@@ -76,12 +76,56 @@ def test_policy_and_divergence_failures_abort_without_recovery() -> None:
 
     assert (
         controller.decide(_request(), ToolEffect.WORKSPACE_WRITE, denied, "checkpoint").action
-        is RecoveryAction.ABORT
+        is RecoveryAction.CONTINUE
     )
     assert (
         controller.decide(_request(), ToolEffect.WORKSPACE_WRITE, diverged, "checkpoint").action
         is RecoveryAction.ABORT
     )
+
+
+def test_repeated_read_failure_returns_control_without_more_recovery_budget() -> None:
+    budget = RunBudgetTracker(RunBudgetLimits(max_recovery_attempts=1))
+    controller = RecoveryController(run_budget=budget)
+    request = _request("read_text_file")
+
+    assert (
+        controller.decide(request, ToolEffect.READ, _failed_result(), None).action
+        is RecoveryAction.RETRY_READ
+    )
+    for expected_count in (2, 3):
+        decision = controller.decide(request, ToolEffect.READ, _failed_result(), None)
+        assert decision.action is RecoveryAction.CONTINUE
+        assert decision.failure_count == expected_count
+        assert not decision.budget_exhausted
+        assert decision.checkpoint_id is None
+    assert budget.snapshot.recovery_attempts == 1
+
+
+def test_repeated_write_without_checkpoint_continues() -> None:
+    controller = RecoveryController()
+    for _ in range(3):
+        decision = controller.decide(_request(), ToolEffect.WORKSPACE_WRITE, _failed_result(), None)
+        assert decision.action is RecoveryAction.CONTINUE
+        assert decision.checkpoint_id is None
+
+
+def test_validation_failure_returns_control_without_retry_or_rollback() -> None:
+    budget = RunBudgetTracker(RunBudgetLimits(max_recovery_attempts=0))
+    controller = RecoveryController(run_budget=budget)
+    result = CallToolResult(
+        content=[TextContent(type="text", text="bad arguments")],
+        structured_content={"status": "validation_failed", "message": "bad arguments"},
+        is_error=True,
+    )
+
+    for effect in (ToolEffect.READ, ToolEffect.WORKSPACE_WRITE):
+        for _ in range(3):
+            decision = controller.decide(_request(), effect, result, "checkpoint")
+            assert decision.action is RecoveryAction.CONTINUE
+            assert decision.checkpoint_id is None
+            assert not decision.budget_exhausted
+    assert budget.snapshot.recovery_attempts == 0
 
 
 def test_handoff_result_is_bounded_and_machine_readable() -> None:

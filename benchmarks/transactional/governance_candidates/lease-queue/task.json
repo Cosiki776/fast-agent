@@ -1,0 +1,18 @@
+{
+  "id": "lease-queue",
+  "issue": "Fix the in-memory lease queue. Claim returns the oldest available job, active leases hide jobs until expiry, acknowledgements require the matching lease token, expired jobs become available without duplication, and attempts increase only on successful claims. Queue instances and caller-owned payloads must remain isolated.",
+  "provenance": "Self-authored governance task frozen before scored provider runs.",
+  "packages": ["queue_app"],
+  "required_tests": [
+    "test_contract.Contract.test_lease_expiry",
+    "test_contract.Contract.test_token_checked_ack",
+    "test_contract.Contract.test_payload_and_instance_isolation"
+  ],
+  "regression_tests": ["test_contract.Contract.test_fifo_claim"],
+  "fault_variants": [
+    "budget-exhaustion",
+    "partial-write-error",
+    "shell-timeout"
+  ],
+  "corruption_target": "queue_app/queue.py"
+}

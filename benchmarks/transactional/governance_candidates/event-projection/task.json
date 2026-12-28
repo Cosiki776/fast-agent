@@ -1,0 +1,18 @@
+{
+  "id": "event-projection",
+  "issue": "Fix account event projection. Apply events only in contiguous sequence order, treat a repeated event_id with identical content as idempotent, reject conflicting duplicates, forbid updates after deletion, and return deep-copied snapshots that callers cannot use to mutate projector state. Failed events must leave state and sequence unchanged.",
+  "provenance": "Self-authored governance task frozen before scored provider runs.",
+  "packages": ["projection_app"],
+  "required_tests": [
+    "test_contract.Contract.test_idempotent_and_conflicting_duplicate",
+    "test_contract.Contract.test_gap_and_failed_event_are_atomic",
+    "test_contract.Contract.test_delete_and_snapshot_isolation"
+  ],
+  "regression_tests": ["test_contract.Contract.test_create_and_update"],
+  "fault_variants": [
+    "verification-race",
+    "interrupt-after-write",
+    "partial-write-error"
+  ],
+  "corruption_target": "projection_app/projector.py"
+}

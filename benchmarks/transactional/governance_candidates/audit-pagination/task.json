@@ -1,0 +1,18 @@
+{
+  "id": "audit-pagination",
+  "issue": "Fix audit pagination. Results are ordered by (timestamp, event_id), cursors identify the last returned key rather than an offset, filtering happens before pagination, and appending newer events must not duplicate or skip an existing continuation. Return an independent payload copy and reject malformed cursors with InvalidCursor.",
+  "provenance": "Self-authored governance task frozen before scored provider runs.",
+  "packages": ["audit_app"],
+  "required_tests": [
+    "test_contract.Contract.test_stable_keyset_continuation",
+    "test_contract.Contract.test_filter_before_limit",
+    "test_contract.Contract.test_cursor_and_payload_isolation"
+  ],
+  "regression_tests": ["test_contract.Contract.test_empty_page"],
+  "fault_variants": [
+    "shell-timeout",
+    "concurrent-source-change",
+    "verification-race"
+  ],
+  "corruption_target": "audit_app/store.py"
+}

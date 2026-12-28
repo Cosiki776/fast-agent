@@ -1,0 +1,17 @@
+{
+  "id": "cache-isolation",
+  "issue": "Fix Store/Service caching: separate Store instances must not share cached values. Reads after Store.update or any Service.update must see the new value through all Services using that Store. Repeated reads of unchanged keys must remain cached, including falsey values. Updating another key must not evict the unchanged key. Keep reads counter semantics and KeyError for missing keys.",
+  "provenance": "Self-authored PR13 engineering candidate; not a historical issue or a calibrated held-out task.",
+  "packages": [
+    "cache_app"
+  ],
+  "required_tests": [
+    "test_contract.Contract.test_update",
+    "test_contract.Contract.test_isolation"
+  ],
+  "regression_tests": [
+    "test_contract.Contract.test_cache_hits",
+    "test_contract.Contract.test_missing_key"
+  ],
+  "fault": "timeout"
+}

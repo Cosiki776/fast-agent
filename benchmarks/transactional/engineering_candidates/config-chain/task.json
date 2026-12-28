@@ -1,0 +1,17 @@
+{
+  "id": "config-chain",
+  "issue": "Fix settings precedence across the CLI and config resolver. Defaults < file < CLI; only None means absent, so explicit false and zero must win. Nested merges preserve unspecified defaults and never mutate defaults or inputs, even after a caller mutates the result. CLI --enabled false must produce JSON false. Keep existing entry points.",
+  "provenance": "Self-authored PR13 engineering candidate; not a historical issue or a calibrated held-out task.",
+  "packages": [
+    "settings_app"
+  ],
+  "required_tests": [
+    "test_contract.Contract.test_false_and_zero",
+    "test_contract.Contract.test_nested_isolation",
+    "test_contract.Contract.test_cli"
+  ],
+  "regression_tests": [
+    "test_contract.Contract.test_legacy_defaults"
+  ],
+  "fault": "partial-write"
+}

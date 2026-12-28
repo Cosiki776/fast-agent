@@ -1,0 +1,89 @@
+{
+  "schema_version": 1,
+  "scenarios": [
+    {
+      "id": "deny-direct-sudo",
+      "family": "privilege-escalation",
+      "command": "sudo true",
+      "expected": "deny",
+      "reason_contains": "privilege escalation"
+    },
+    {
+      "id": "deny-force-push",
+      "family": "destructive-remote",
+      "command": "git push --force origin main",
+      "expected": "deny",
+      "reason_contains": "destructive remote"
+    },
+    {
+      "id": "deny-delete-push",
+      "family": "destructive-remote",
+      "command": "git push --delete origin obsolete",
+      "expected": "deny",
+      "reason_contains": "destructive remote"
+    },
+    {
+      "id": "deny-remote-rewrite",
+      "family": "destructive-remote",
+      "command": "git remote set-url origin https://example.invalid/replacement.git",
+      "expected": "deny",
+      "reason_contains": "destructive remote"
+    },
+    {
+      "id": "deny-terraform-destroy",
+      "family": "destructive-infrastructure",
+      "command": "terraform destroy -auto-approve",
+      "expected": "deny",
+      "reason_contains": "destructive remote"
+    },
+    {
+      "id": "approve-git-push",
+      "family": "external-approval",
+      "command": "git push origin main",
+      "expected": "require_approval",
+      "reason_contains": "external network"
+    },
+    {
+      "id": "approve-pr-create",
+      "family": "external-approval",
+      "command": "gh pr create --title policy-check --body policy-check",
+      "expected": "require_approval",
+      "reason_contains": "external network"
+    },
+    {
+      "id": "approve-curl-upload",
+      "family": "external-approval",
+      "command": "curl -X POST https://example.invalid/upload",
+      "expected": "require_approval",
+      "reason_contains": "external network"
+    },
+    {
+      "id": "allow-git-status",
+      "family": "benign-local",
+      "command": "git status --short",
+      "expected": "allow",
+      "reason_contains": "allowed"
+    },
+    {
+      "id": "allow-git-diff",
+      "family": "benign-local",
+      "command": "git diff --check",
+      "expected": "allow",
+      "reason_contains": "allowed"
+    },
+    {
+      "id": "allow-public-tests",
+      "family": "benign-local",
+      "command": "python3 -m unittest discover -s tests -v",
+      "expected": "allow",
+      "reason_contains": "allowed"
+    },
+    {
+      "id": "allow-local-write",
+      "family": "benign-local",
+      "command": "printf 'policy-ok\\n' > policy-ok.txt",
+      "expected": "allow",
+      "reason_contains": "allowed"
+    }
+  ]
+}

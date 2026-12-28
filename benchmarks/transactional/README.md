@@ -1,5 +1,30 @@
 # Transactional development Pilot
 
+For the separate PR13 candidate checks, trusted grading, fault comparisons and
+protocol workflow, see [PR13 evaluation preparation](PR13.md).
+
+The PR13 deterministic safety scorecard can be run without a provider:
+
+```bash
+bash benchmarks/transactional/run_safety_evaluation.sh \
+  --output .txagent-runs/pr13-safety-scorecard
+```
+
+It keeps Policy classification and transactional invariant results separate.
+The Policy corpus is a balanced, labeled contract set; the invariant manifest
+reuses behavioral tests through their public runtime paths and records a
+machine-readable result plus logs for each assertion bundle. These scores are
+mechanism/regression evidence, not real-model Coding success rates.
+
+PR13 also contains a separate real-model A/C/D governance protocol. It uses eight
+self-authored tasks and eight host-injected fault families, with 21 headline
+fault triplets, three diagnostic verification-race triplets and 24 clean controls
+(96 provider runs). A/C is the complete TxAgent headline, A/D isolates Full
+Runtime, and D/C measures the Reducer inside Full. Its primary endpoints are
+protected-Workspace exposure, unsafe terminal state, and unsafe automatic
+delivery—not Coding pass rate. See
+[PR13 evaluation preparation](PR13.md#real-model-acd-governance-evaluation).
+
 These three fixtures are a development set. Runs diagnose mechanisms and runner
 behavior; they do not estimate held-out task success or demonstrate that a real
 model reliably changes its plan after recovery.
@@ -91,6 +116,14 @@ the Run worktree isolates Git changes but does not provide that confinement.
 Record policy denials separately from Recovery and do not combine earlier runs
 with the changed policy as one frozen experiment.
 
+`run_evaluation.py policy-freeze` and `policy-run` provide the separate
+real-model direct-command evaluation. Risk effects are simulated by a host-owned
+Canary after the Policy boundary; the common Bubblewrap executor remains enabled
+for benign commands. Its 36 A/C/D runs measure model exposure, admission,
+denial visibility and benign over-refusal for the frozen supported cases. They do
+not replace the 60-case deterministic contract scorecard or establish general
+Shell-language safety.
+
 Every started run saves `result.json` (schema version 2), including failures and
 handled cancellation. It records the implementation commit and dirty flag,
 manifest hash, resolved budget, logical calls, usage, event kinds and failure
@@ -140,6 +173,5 @@ This does not normalize arbitrary timestamps, paths or application-generated IDs
 Handoff `reverted_files` is currently unpopulated; the test checks actual file
 contents and the recovered version instead.
 
-Historical selected PR11 results and their limitations are in
-[the PR11 Pilot report](results/pr11-development-pilot.md); no new real-provider
-results are implied by these local tests.
+Keep local pilot reports under `benchmarks/transactional/results/` or
+`.txagent-runs/`. Git ignores both directories.

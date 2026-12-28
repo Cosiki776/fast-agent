@@ -24,7 +24,7 @@ class ToolEventKind(StrEnum):
     CHECKPOINTED = "tool.checkpointed"
     CHECKPOINT_FAILED = "tool.checkpoint_failed"
     EXECUTION_STARTED = "tool.execution_started"
-    RESULT_STORED = "tool.result_stored"
+    RESULT_RECEIVED = "tool.result_received"
     COMMITTED = "tool.committed"
     VALIDATION_FAILED = "tool.validation_failed"
     DENIED = "tool.denied"
@@ -88,10 +88,10 @@ class ToolExecutionStarted(ToolEventBase):
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
-class ToolResultStored(ToolEventBase):
-    kind: ClassVar[ToolEventKind] = ToolEventKind.RESULT_STORED
+class ToolResultReceived(ToolEventBase):
+    """The tool returned; conversation persistence is owned by the harness."""
 
-    artifact_id: str
+    kind: ClassVar[ToolEventKind] = ToolEventKind.RESULT_RECEIVED
     is_error: bool
 
 
@@ -150,7 +150,7 @@ type ToolEvent = (
     | ToolCheckpointed
     | ToolCheckpointFailed
     | ToolExecutionStarted
-    | ToolResultStored
+    | ToolResultReceived
     | ToolCommitted
     | ToolValidationFailed
     | ToolDenied

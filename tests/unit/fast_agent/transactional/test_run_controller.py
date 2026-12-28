@@ -25,6 +25,26 @@ if TYPE_CHECKING:
     from pathlib import Path
 
 
+def test_manual_rewind_failure_stays_suspended_and_is_auditable(tmp_path: Path) -> None:
+    from fast_agent.transactional.run_events import RunSuspended
+
+    run_id = RunId("manual-rewind")
+    with SQLiteRunEventStore(tmp_path / "events.sqlite3") as events:
+        events.append(RunStarted(run_id=run_id, profile="full"))
+        controller = TransactionalCodingRun(run_id, events, RunBudgetTracker(RunBudgetLimits()))
+
+        def fail_restore(checkpoint_id: str) -> str:
+            assert controller.state is RunState.SUSPENDED
+            raise OSError("missing CAS object")
+
+        with pytest.raises(OSError, match="CAS"):
+            controller.rewind("cp-1", fail_restore)
+        assert controller.state is RunState.SUSPENDED
+        event = events.events_for_run(run_id)[-1].event
+        assert isinstance(event, RunSuspended) and "cp-1" in event.reason
+        assert "completed" not in event.reason
+
+
 @pytest.mark.asyncio
 async def test_controller_reuses_run_and_stops_after_wall_time_budget(tmp_path: Path) -> None:
     now = 0.0

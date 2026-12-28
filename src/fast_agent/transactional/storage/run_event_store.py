@@ -10,14 +10,18 @@ from fast_agent.transactional.models import RunId
 from fast_agent.transactional.run_events import (
     PromotionApplied,
     PromotionRejected,
+    RunAbandoned,
     RunAgentCompleted,
     RunEvent,
     RunEventKind,
     RunFailed,
+    RunForceApplyRequested,
     RunProjection,
     RunRecovered,
     RunRecoveryStarted,
+    RunResumed,
     RunStarted,
+    RunSuspended,
     RunVerificationBlocked,
     RunVerificationFailed,
     RunVerificationStarted,
@@ -192,6 +196,14 @@ def _stored_event(row: sqlite3.Row) -> StoredRunEvent:
             reason=_required_string(payload, "reason"),
             patch_artifact_id=_required_string(payload, "patch_artifact_id"),
         )
+    elif kind is RunEventKind.SUSPENDED:
+        event = RunSuspended(**fields, reason=_required_string(payload, "reason"))
+    elif kind is RunEventKind.RESUMED:
+        event = RunResumed(**fields, reason=_required_string(payload, "reason"))
+    elif kind is RunEventKind.ABANDONED:
+        event = RunAbandoned(**fields, reason=_required_string(payload, "reason"))
+    elif kind is RunEventKind.FORCE_APPLY_REQUESTED:
+        event = RunForceApplyRequested(**fields, reason=_required_string(payload, "reason"))
     else:
         event = RunFailed(**fields, reason=_required_string(payload, "reason"))
     return StoredRunEvent(int(row["sequence"]), event)

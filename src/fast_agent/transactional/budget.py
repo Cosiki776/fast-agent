@@ -86,6 +86,10 @@ class RunBudgetTracker:
     def limits(self) -> RunBudgetLimits:
         return self._limits
 
+    def reset(self) -> None:
+        """Start a fresh allowance after explicit user continuation."""
+        self.__init__(self._limits, clock=self._clock)
+
     @property
     def snapshot(self) -> RunBudgetSnapshot:
         return RunBudgetSnapshot(

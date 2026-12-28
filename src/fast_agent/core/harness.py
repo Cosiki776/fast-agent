@@ -128,12 +128,43 @@ class HarnessSession:
         from fast_agent.commands.verification_retry import parse_verification_retry
 
         if isinstance(message, str):
+            parts = message.strip().split(maxsplit=1)
+            if parts and parts[0] in {"/tx-checkpoints", "/tx-diff", "/tx-rewind"}:
+                args = message.split()
+                expected = 1 if parts[0] == "/tx-checkpoints" else 2
+                if len(args) != expected:
+                    raise ValueError(f"Usage: {parts[0]}" + (" <id>" if expected == 2 else ""))
+                return await self._checkpoint_command(
+                    args[0], args[1] if expected == 2 else None, agent_name
+                )
+            if parts and parts[0] in {"/tx-resume", "/tx-force-apply"}:
+                if parts[0] == "/tx-force-apply" and len(parts) != 1:
+                    raise ValueError("Usage: /tx-force-apply")
+                return await self._continue_candidate(
+                    force=parts[0] == "/tx-force-apply",
+                    message=parts[1]
+                    if len(parts) == 2
+                    else "Continue repairing the retained candidate.",
+                    agent_name=agent_name,
+                    request_params=request_params,
+                )
             command = parse_verification_retry(message)
             if command is not None:
                 return await self.retry_verification(
                     command, agent_name=agent_name, request_params=request_params
                 )
+        previous_runtime = self._record.transactional_runtime
         agent = await self._begin_operation("send", agent_name)
+        if (
+            previous_runtime is not None
+            and previous_runtime is not self._record.transactional_runtime
+            and isinstance(message, str)
+        ):
+            message = (
+                "[New task: the candidate workspace was reset from the current user workspace. "
+                "Previous candidate edits were discarded. Read files again before editing.]\n"
+                + message
+            )
         try:
 
             async def execute() -> str:
@@ -149,6 +180,102 @@ class HarnessSession:
             return await self._call_agent_once(execute, retry)
         finally:
             await self._end_operation("send")
+
+    async def _checkpoint_command(
+        self, command: str, checkpoint_id: str | None, agent_name: str | None
+    ) -> str:
+        from fast_agent.agents.llm_decorator import LlmDecorator
+        from fast_agent.agents.mcp_agent import McpAgent
+        from fast_agent.mcp.prompt import Prompt
+        from fast_agent.transactional.run_events import RunState
+
+        await self._begin_operation("checkpoint", agent_name)
+        try:
+            runtime = self._record.transactional_runtime
+            if runtime is None or runtime.workspace_state is None or runtime.controller is None:
+                raise ValueError("Checkpoint commands require a Full transactional session")
+            workspace = runtime.workspace_state
+            if not workspace.checkpoint_enabled:
+                return "Checkpoints are disabled for this session."
+            if command == "/tx-checkpoints":
+                return (
+                    "\n".join(
+                        f"{key}  {label}" for key, label in workspace.checkpoint_labels.items()
+                    )
+                    or "No retained tool checkpoints."
+                )
+            assert checkpoint_id is not None
+            checkpoint = workspace.require_checkpoint(checkpoint_id)
+            if command == "/tx-rewind" and runtime.controller.state in {
+                RunState.PROMOTED,
+                RunState.ABANDONED,
+            }:
+                raise ValueError("Cannot rewind an applied or abandoned task; start a new task")
+            runtime.controller.require_stopped_tools()
+            for current in self._record.instance.agents.values():
+                if isinstance(current, McpAgent) and current.shell_runtime is not None:
+                    await current.shell_runtime.require_idle_workspace()
+                    if command == "/tx-rewind":
+                        await current.shell_runtime.close()
+            if command == "/tx-diff":
+                assert workspace.checkpoint_manager is not None
+                return workspace.checkpoint_manager.diff(checkpoint)
+            # Record the context invalidation before restoring, including partial restore failures.
+            notice = Prompt.user(
+                f"[User requested rewind to checkpoint {checkpoint_id}. Previous tool results "
+                "and verification may be stale. Read the current files before continuing.]"
+            )
+            for current in self._record.instance.agents.values():
+                if isinstance(current, LlmDecorator):
+                    current.load_message_history([*current.message_history, notice])
+                    await self._save_persisted_history(current)
+            runtime.controller.rewind(checkpoint_id, workspace.restore_checkpoint)
+            runtime.coordinator.reset_recovery()
+            return f"Restored {checkpoint_id} in the Worktree. Suspended; use /tx-resume [instruction]."
+        finally:
+            await self._end_operation("checkpoint")
+
+    async def _continue_candidate(
+        self,
+        *,
+        force: bool,
+        message: str,
+        agent_name: str | None,
+        request_params: RequestParams | None,
+    ) -> str:
+        from fast_agent.agents.mcp_agent import McpAgent
+
+        agent = await self._begin_operation("continue_candidate", agent_name)
+        try:
+            runtime = self._record.transactional_runtime
+            if runtime is None or runtime.controller is None or runtime.workspace_state is None:
+                raise ValueError("This session has no transactional candidate")
+            if runtime.worktree is None:
+                raise ValueError("This session has no candidate Worktree")
+            runtime.controller.require_stopped_tools()
+            for current in self._record.instance.agents.values():
+                if isinstance(current, McpAgent) and current.shell_runtime is not None:
+                    await current.shell_runtime.require_idle_workspace()
+                    await current.shell_runtime.close()
+            if force:
+                runtime.controller.force_apply(runtime.workspace_state.promoter().force_apply)
+                return "Candidate applied to the source workspace, replacing concurrent changes."
+            runtime.controller.resume()
+            runtime.coordinator.reset_recovery()
+
+            async def execute() -> str:
+                result = await agent.send(message, request_params)
+                await self._finish_agent_call(agent)
+                return result
+
+            async def retry(evidence: str) -> str:
+                result = await agent.send(evidence, request_params)
+                await self._finish_agent_call(agent)
+                return result
+
+            return await self._call_agent_once(execute, retry)
+        finally:
+            await self._end_operation("continue_candidate")
 
     async def retry_verification(
         self,
@@ -1014,13 +1141,17 @@ class AgentHarness:
 
     def _create_transactional_resources(
         self,
+        previous: TransactionalRuntime | None = None,
     ) -> tuple[TransactionalRuntime, WorktreeManager | None] | None:
         settings = self._fast_agent.context.config
         if settings is None:
             return None
 
+        from dataclasses import replace
+
         from fast_agent.paths import resolve_home_paths
         from fast_agent.transactional.assembly import TransactionalRuntimeAssembler
+        from fast_agent.transactional.checkpoint._git import git
         from fast_agent.transactional.checkpoint.snapshot import WorkspaceSnapshotManager
         from fast_agent.transactional.checkpoint.worktree import WorktreeManager
         from fast_agent.transactional.models import new_run_id
@@ -1050,6 +1181,13 @@ class AgentHarness:
                 runtime_root / "worktrees",
             )
             self._bind_environment_to_source_workspace()
+            if previous is not None and previous.worktree is not None:
+                snapshot = snapshot_manager.capture()
+                worktree = replace(previous.worktree, baseline_commit=snapshot.base_commit)
+                git(worktree.worktree_path, "reset", "--hard", snapshot.base_commit)
+                git(worktree.worktree_path, "clean", "-fdx")
+                snapshot_manager.materialize(snapshot, worktree)
+                snapshot_manager.assert_source_unchanged(snapshot)
 
         runtime = TransactionalRuntimeAssembler(transactional, runtime_root / "runs").assemble(
             run_id=run_id,
@@ -1099,33 +1237,29 @@ class AgentHarness:
         from fast_agent.agents.llm_agent import LlmAgent
         from fast_agent.agents.mcp_agent import McpAgent
         from fast_agent.core.direct_factory import _apply_transactional_budget_hooks
-        from fast_agent.transactional.run_events import RunState
 
         previous = record.transactional_runtime
         if previous is None or previous.controller is None:
             return
-        source_invalidated = (
-            previous.controller.state is RunState.FAILED
-            and previous.workspace_state is not None
-            and previous.workspace_state.source_changed
-            and previous.worktree is None
-        )
-        if not source_invalidated and previous.controller.state not in {
-            RunState.PROMOTED,
-            RunState.VERIFIED,
-            RunState.AGENT_COMPLETED,
-            RunState.PROMOTION_REJECTED,
-        }:
+        if (
+            previous.run_event_store is not None
+            and len(previous.run_event_store.events_for_run(previous.run_id)) == 1
+            and not previous.event_store.events_for_run(previous.run_id)
+        ):
             return
-        resources = self._create_transactional_resources()
+        previous.controller.require_stopped_tools()
+        for agent in record.instance.agents.values():
+            if isinstance(agent, McpAgent) and agent.shell_runtime is not None:
+                await agent.shell_runtime.require_idle_workspace()
+                await agent.shell_runtime.close()
+        previous.controller.abandon()
+        resources = self._create_transactional_resources(previous)
         if resources is None:
             raise RuntimeError("Cannot disable transactional runtime in an active session")
         runtime, manager = resources
         try:
             for agent in record.instance.agents.values():
                 if isinstance(agent, McpAgent):
-                    if agent.shell_runtime is not None:
-                        await agent.shell_runtime.close()
                     agent.bind_transactional_execution(runtime.run_id, runtime.coordinator)
                     if runtime.workspace is not None:
                         agent.bind_transactional_workspace(
@@ -1142,20 +1276,9 @@ class AgentHarness:
                 manager.cleanup(runtime.worktree)
             record.closed = True
             raise
-        _, old_manager = self._transactional_resources[id(record.instance)]
-        retain = previous.requires_manual_review
         previous.close()
         record.transactional_runtime = runtime
         self._transactional_resources[id(record.instance)] = resources
-        settings = self._fast_agent.context.config
-        if (
-            old_manager is not None
-            and previous.worktree is not None
-            and settings is not None
-            and not settings.transactional.keep_worktree
-            and not retain
-        ):
-            old_manager.cleanup(previous.worktree)
 
     def _transactional_runtime_for_instance(
         self,

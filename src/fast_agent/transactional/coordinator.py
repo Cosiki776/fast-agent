@@ -20,7 +20,7 @@ from fast_agent.transactional.events import (
     ToolExecutionStarted,
     ToolFailed,
     ToolProposed,
-    ToolResultStored,
+    ToolResultReceived,
     ToolRollbackStarted,
     ToolRolledBack,
     ToolValidated,
@@ -50,7 +50,6 @@ from fast_agent.transactional.recovery.controller import (
     recovery_handoff_result,
 )
 from fast_agent.transactional.run_events import RunFailed, RunRecovered, RunRecoveryStarted
-from fast_agent.transactional.storage.artifact_store import ArtifactKind
 
 if TYPE_CHECKING:
     from fast_agent.transactional.budget import BudgetDimension, RunBudgetTracker
@@ -88,7 +87,9 @@ class TransactionCoordinator:
         prepare_execution: Callable[[ToolExecutionRequest, ToolEffect], str | None] | None = None,
     ) -> None:
         self._event_store = event_store
-        self._artifact_store = artifact_store
+        # Kept as a constructor argument for existing integrations; tool bodies
+        # now live exclusively in the harness conversation history.
+        del artifact_store
         self._denial_reason = denial_reason
         self._checkpoint_creator = checkpoint_creator
         self._checkpoint_restorer = checkpoint_restorer
@@ -101,6 +102,10 @@ class TransactionCoordinator:
         self._run_event_store = run_event_store
         self._transaction_id_factory = transaction_id_factory
         self._prepare_execution = prepare_execution
+
+    def reset_recovery(self) -> None:
+        if self._recovery_controller is not None:
+            self._release_checkpoints(*self._recovery_controller.reset_failures())
 
     async def coordinate(
         self,
@@ -322,20 +327,14 @@ class TransactionCoordinator:
 
         result = outcome.result
         serialized_result = serialize_tool_result(result)
-        artifact = self._artifact_store.put(
-            serialized_result,
-            media_type="application/json",
-            kind=ArtifactKind.RAW_RESULT,
-        )
         if self._run_budget is not None:
             self._run_budget.record_artifact_output(len(serialized_result))
         is_error = result.is_error
         self._event_store.append(
-            ToolResultStored(
+            ToolResultReceived(
                 run_id=request.run_id,
                 transaction_id=transaction_id,
                 tool_call_id=request.tool_call_id,
-                artifact_id=artifact.artifact_id,
                 is_error=is_error,
             )
         )
@@ -343,11 +342,9 @@ class TransactionCoordinator:
         reduced_result = result
         if self._result_reducer is not None:
             try:
-                reduced_result = self._result_reducer(request, result, artifact.artifact_id)
+                reduced_result = self._result_reducer(request, result, request.tool_call_id)
             except Exception:
-                # The raw artifact is already durable, so reduction failure can safely
-                # degrade to a bounded deterministic view without losing evidence.
-                reduced_result = bounded_fallback_result(result, artifact.artifact_id)
+                reduced_result = bounded_fallback_result(result, request.tool_call_id)
 
         if is_error:
             try:
@@ -438,6 +435,24 @@ class TransactionCoordinator:
             self._release_checkpoints(checkpoint_id, *controller.reset_failures())
             self._fail_run(request.run_id, reason)
             raise ToolExecutionAbortedError(reason)
+
+        if decision.action is RecoveryAction.REPLAN:
+            self._release_checkpoints(checkpoint_id, *controller.reset_failures())
+            return recovery_handoff_result(
+                result,
+                RecoveryHandoff(
+                    workspace_version=None,
+                    rolled_back=False,
+                    reverted_files=(),
+                    failed_hypothesis=decision.failure.summary,
+                    evidence=(f"same failure observed {decision.failure_count} times",),
+                    forbidden_repeat=(decision.failure.summary,),
+                    required_next_step=(
+                        "Files were not rolled back and may contain partial changes. "
+                        "Inspect the current workspace, re-localize the cause, and try a different approach."
+                    ),
+                ),
+            )
 
         restore = self._checkpoint_restorer
         restore_checkpoint = decision.checkpoint_id
@@ -543,7 +558,7 @@ def classify_tool_effect(tool_name: str) -> ToolEffect:
 
 
 def serialize_tool_result(result: CallToolResult) -> bytes:
-    """Serialize the complete standard MCP result stored as transaction evidence."""
+    """Measure the received MCP result for output-budget accounting."""
 
     return result.model_dump_json(by_alias=True, exclude_none=True).encode("utf-8")
 

@@ -18,7 +18,7 @@ from fast_agent.transactional.events import (
     ToolExecutionStarted,
     ToolFailed,
     ToolProposed,
-    ToolResultStored,
+    ToolResultReceived,
     ToolRollbackStarted,
     ToolRolledBack,
     ToolValidated,
@@ -302,11 +302,8 @@ def _payload_for_event(event: ToolEvent) -> dict[str, JsonValue]:
             "error_type": event.error_type,
             "message": event.message,
         }
-    if isinstance(event, ToolResultStored):
-        return {
-            "artifact_id": event.artifact_id,
-            "is_error": event.is_error,
-        }
+    if isinstance(event, ToolResultReceived):
+        return {"is_error": event.is_error}
     if isinstance(event, ToolValidationFailed | ToolDenied | ToolRollbackStarted | ToolFailed):
         return {"reason": event.reason}
     if isinstance(event, ToolRolledBack):
@@ -389,11 +386,9 @@ def _event_from_record(
         )
     if kind is ToolEventKind.EXECUTION_STARTED:
         return ToolExecutionStarted(**_identity_kwargs(identity))
-    if kind is ToolEventKind.RESULT_STORED:
-        return ToolResultStored(
-            **_identity_kwargs(identity),
-            artifact_id=_payload_str(payload, "artifact_id"),
-            is_error=_payload_bool(payload, "is_error"),
+    if kind is ToolEventKind.RESULT_RECEIVED:
+        return ToolResultReceived(
+            **_identity_kwargs(identity), is_error=_payload_bool(payload, "is_error")
         )
     if kind is ToolEventKind.COMMITTED:
         return ToolCommitted(**_identity_kwargs(identity))

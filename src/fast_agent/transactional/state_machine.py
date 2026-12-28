@@ -20,7 +20,7 @@ _STATE_BY_EVENT_KIND: Final[dict[ToolEventKind, TransactionState]] = {
     ToolEventKind.CHECKPOINTED: TransactionState.CHECKPOINTED,
     ToolEventKind.CHECKPOINT_FAILED: TransactionState.CHECKPOINT_FAILED,
     ToolEventKind.EXECUTION_STARTED: TransactionState.EXECUTING,
-    ToolEventKind.RESULT_STORED: TransactionState.RESULT_STORED,
+    ToolEventKind.RESULT_RECEIVED: TransactionState.RESULT_RECEIVED,
     ToolEventKind.COMMITTED: TransactionState.COMMITTED,
     ToolEventKind.VALIDATION_FAILED: TransactionState.VALIDATION_FAILED,
     ToolEventKind.DENIED: TransactionState.DENIED,
@@ -60,16 +60,12 @@ _ALLOWED_TRANSITIONS: Final[dict[TransactionState | None, frozenset[TransactionS
     TransactionState.CHECKPOINT_FAILED: frozenset({TransactionState.FAILED}),
     TransactionState.EXECUTING: frozenset(
         {
-            TransactionState.RESULT_STORED,
+            TransactionState.RESULT_RECEIVED,
             TransactionState.EXECUTION_FAILED,
         }
     ),
-    TransactionState.RESULT_STORED: frozenset(
-        {
-            TransactionState.COMMITTED,
-            TransactionState.ROLLING_BACK,
-            TransactionState.FAILED,
-        }
+    TransactionState.RESULT_RECEIVED: frozenset(
+        {TransactionState.COMMITTED, TransactionState.ROLLING_BACK, TransactionState.FAILED}
     ),
     TransactionState.VALIDATION_FAILED: frozenset({TransactionState.FAILED}),
     TransactionState.DENIED: frozenset({TransactionState.FAILED}),

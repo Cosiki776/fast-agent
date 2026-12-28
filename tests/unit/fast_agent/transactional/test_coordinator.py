@@ -23,7 +23,7 @@ from fast_agent.transactional.events import (
     ToolCheckpointFailed,
     ToolEventKind,
     ToolProposed,
-    ToolResultStored,
+    ToolResultReceived,
 )
 from fast_agent.transactional.execution import (
     ToolExecutionAbortedError,
@@ -40,7 +40,7 @@ from fast_agent.transactional.models import (
 )
 from fast_agent.transactional.recovery.controller import RecoveryController
 from fast_agent.transactional.run_events import RunEventKind, RunStarted
-from fast_agent.transactional.storage.artifact_store import ArtifactId, FileArtifactStore
+from fast_agent.transactional.storage.artifact_store import FileArtifactStore
 from fast_agent.transactional.storage.event_store import SQLiteEventStore
 from fast_agent.transactional.storage.run_event_store import SQLiteRunEventStore
 
@@ -199,23 +199,21 @@ async def test_success_persists_intent_result_and_commit_in_order(tmp_path: Path
     assert [event.kind for event in events] == [
         ToolEventKind.PROPOSED,
         ToolEventKind.EXECUTION_STARTED,
-        ToolEventKind.RESULT_STORED,
+        ToolEventKind.RESULT_RECEIVED,
         ToolEventKind.COMMITTED,
     ]
     proposed = events[0]
     assert isinstance(proposed, ToolProposed)
     assert proposed.effect is ToolEffect.WORKSPACE_WRITE
     stored = events[2]
-    assert isinstance(stored, ToolResultStored)
-    assert artifact_store.read(ArtifactId(stored.artifact_id)) == serialize_tool_result(
-        expected_result
-    )
+    assert isinstance(stored, ToolResultReceived)
+    assert not list((artifact_store.root / "objects").rglob("*"))
     assert event_store.replay(TRANSACTION_ID).state is TransactionState.COMMITTED
     event_store.close()
 
 
 @pytest.mark.asyncio
-async def test_error_result_is_stored_before_transaction_fails(tmp_path: Path) -> None:
+async def test_error_receipt_is_recorded_without_duplicate_result_storage(tmp_path: Path) -> None:
     coordinator, event_store, artifact_store = _coordinator(tmp_path)
     expected_result = _result("missing file", is_error=True)
 
@@ -229,15 +227,13 @@ async def test_error_result_is_stored_before_transaction_fails(tmp_path: Path) -
     assert [event.kind for event in events] == [
         ToolEventKind.PROPOSED,
         ToolEventKind.EXECUTION_STARTED,
-        ToolEventKind.RESULT_STORED,
+        ToolEventKind.RESULT_RECEIVED,
         ToolEventKind.FAILED,
     ]
     stored = events[2]
-    assert isinstance(stored, ToolResultStored)
+    assert isinstance(stored, ToolResultReceived)
     assert stored.is_error is True
-    assert artifact_store.read(ArtifactId(stored.artifact_id)) == serialize_tool_result(
-        expected_result
-    )
+    assert not list((artifact_store.root / "objects").rglob("*"))
     assert event_store.replay(TRANSACTION_ID).state is TransactionState.FAILED
     event_store.close()
 
@@ -361,8 +357,9 @@ async def test_recovery_abort_is_terminal_and_preserves_error_evidence(
             await coordinator.coordinate(_request("read_text_file"), call_next)
         events = _events(event_store)
         assert events[-1].kind is ToolEventKind.FAILED
-        stored = next(event for event in events if isinstance(event, ToolResultStored))
-        assert b"failure evidence" in artifacts.read(ArtifactId(stored.artifact_id))
+        stored = next(event for event in events if isinstance(event, ToolResultReceived))
+        assert stored.is_error
+        assert not list((artifacts.root / "objects").rglob("*"))
         assert list(run_events.events_for_run(RUN_ID))[-1].event.kind is RunEventKind.FAILED
     finally:
         run_events.close()
@@ -628,7 +625,7 @@ async def test_repeated_write_failure_rolls_back_and_returns_handoff(
         ToolEventKind.AUTHORIZED,
         ToolEventKind.CHECKPOINTED,
         ToolEventKind.EXECUTION_STARTED,
-        ToolEventKind.RESULT_STORED,
+        ToolEventKind.RESULT_RECEIVED,
         ToolEventKind.ROLLBACK_STARTED,
         ToolEventKind.ROLLED_BACK,
         ToolEventKind.FAILED,
@@ -812,7 +809,7 @@ def test_raw_result_serialization_preserves_standard_mcp_fields() -> None:
 
 
 @pytest.mark.asyncio
-async def test_reducer_returns_bounded_result_after_raw_artifact_is_stored(tmp_path: Path) -> None:
+async def test_reducer_returns_bounded_result_without_duplicate_storage(tmp_path: Path) -> None:
     reducer = CodingToolResultReducer(ReducerLimits(max_result_bytes=512, max_items=4))
     coordinator, event_store, artifact_store = _coordinator(tmp_path, result_reducer=reducer)
     raw_text = "\n".join(f"log line {index}" for index in range(2_000))
@@ -832,21 +829,19 @@ async def test_reducer_returns_bounded_result_after_raw_artifact_is_stored(tmp_p
     )
     events = _events(event_store)
     stored = events[2]
-    assert isinstance(stored, ToolResultStored)
+    assert isinstance(stored, ToolResultReceived)
 
-    assert artifact_store.read(ArtifactId(stored.artifact_id)) == serialize_tool_result(
-        expected_result
-    )
+    assert not list((artifact_store.root / "objects").rglob("*"))
     content = outcome.result.content[0]
     assert isinstance(content, TextContent)
     assert len(content.text.encode("utf-8")) <= 512
     assert raw_text not in content.text
-    assert f"output_artifact: {stored.artifact_id}" in content.text
+    assert f"tool_call_id: {stored.tool_call_id}" in content.text
     event_store.close()
 
 
 @pytest.mark.asyncio
-async def test_reducer_preserves_short_exact_result_after_storing_artifact(tmp_path: Path) -> None:
+async def test_reducer_preserves_short_exact_result(tmp_path: Path) -> None:
     reducer = CodingToolResultReducer(ReducerLimits(max_result_bytes=512))
     coordinator, event_store, _ = _coordinator(tmp_path, result_reducer=reducer)
     expected_result = _result("source line one\nsource line two")
@@ -861,13 +856,13 @@ async def test_reducer_preserves_short_exact_result_after_storing_artifact(tmp_p
 
 
 @pytest.mark.asyncio
-async def test_reducer_failure_returns_bounded_fallback_with_artifact_reference(
+async def test_reducer_failure_returns_bounded_fallback_with_call_reference(
     tmp_path: Path,
 ) -> None:
     def failing_reducer(
         request: ToolExecutionRequest,
         result: CallToolResult,
-        artifact_id: ArtifactId,
+        tool_call_id: ToolCallId,
         /,
     ) -> CallToolResult:
         raise RuntimeError("reducer bug")
@@ -879,11 +874,11 @@ async def test_reducer_failure_returns_bounded_fallback_with_artifact_reference(
 
     outcome = await coordinator.coordinate(_request("execute"), call_next)
     stored = _events(event_store)[2]
-    assert isinstance(stored, ToolResultStored)
+    assert isinstance(stored, ToolResultReceived)
     content = outcome.result.content[0]
     assert isinstance(content, TextContent)
     assert len(content.text.encode("utf-8")) <= 8 * 1024
-    assert f"output_artifact: {stored.artifact_id}" in content.text
+    assert f"tool_call_id: {stored.tool_call_id}" in content.text
     event_store.close()
 
 

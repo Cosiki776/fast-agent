@@ -55,6 +55,10 @@ class TransactionalSettings(BaseModel):
     mode: Literal["coding"] = "coding"
     runtime_root: str | None = None
     keep_worktree: bool = True
+    checkpoint_enabled: bool = Field(
+        default=True,
+        description="Create rollback checkpoints before workspace writes and completion verification.",
+    )
     max_tool_calls: NonNegativeInt | None = 80
     max_llm_calls: NonNegativeInt | None = 20
     max_wall_time_seconds: NonNegativeFloat | None = 1800

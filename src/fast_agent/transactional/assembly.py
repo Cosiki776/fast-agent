@@ -68,6 +68,8 @@ class TransactionalRuntime:
     def requires_manual_review(self) -> bool:
         """Whether this Run's Worktree must be retained for manual review."""
         return self.controller is not None and self.controller.state in {
+            RunState.SUSPENDED,
+            RunState.FAILED,
             RunState.PROMOTION_REJECTED,
             RunState.VERIFICATION_BLOCKED,
         }
@@ -169,9 +171,6 @@ class TransactionalRuntimeAssembler:
         worktree_manager: WorktreeManager | None,
         verification_environment: ShellEnvironment | None,
     ) -> TransactionalRuntime:
-        if worktree is not None and worktree.run_id != run_id:
-            event_store.close()
-            raise ValueError("Run worktree belongs to a different transactional run")
         workspace = RunWorkspace(
             run_id,
             run_root,
@@ -180,6 +179,7 @@ class TransactionalRuntimeAssembler:
             snapshot_manager=snapshot_manager,
             snapshot=snapshot,
             worktree_manager=worktree_manager,
+            checkpoint_enabled=self._settings.checkpoint_enabled,
         )
         policy = CodingToolPolicy(
             workspace.path,
@@ -194,8 +194,7 @@ class TransactionalRuntimeAssembler:
         )
 
         def create_checkpoint(request: ToolExecutionRequest) -> str:
-            del request
-            return workspace.save_checkpoint()
+            return workspace.save_checkpoint(request.tool_name)
 
         def prepare_execution(request: ToolExecutionRequest, effect: ToolEffect) -> str | None:
             if effect is not ToolEffect.READ:
@@ -212,7 +211,7 @@ class TransactionalRuntimeAssembler:
         coordinator = TransactionCoordinator(
             event_store,
             artifact_store,
-            checkpoint_creator=create_checkpoint,
+            checkpoint_creator=create_checkpoint if self._settings.checkpoint_enabled else None,
             checkpoint_restorer=workspace.restore_checkpoint,
             checkpoint_releaser=workspace.release_checkpoint,
             result_reducer=reducer,
@@ -262,9 +261,15 @@ class TransactionalRuntimeAssembler:
             else str(workspace.initial_fingerprint)
             if workspace.initial_fingerprint
             else None,
-            create_verification_checkpoint=workspace.save_checkpoint,
-            restore_verification_checkpoint=workspace.restore_checkpoint,
-            release_verification_checkpoint=workspace.release_checkpoint,
+            create_verification_checkpoint=workspace.save_checkpoint
+            if self._settings.checkpoint_enabled
+            else None,
+            restore_verification_checkpoint=workspace.restore_checkpoint
+            if self._settings.checkpoint_enabled
+            else None,
+            release_verification_checkpoint=workspace.release_checkpoint
+            if self._settings.checkpoint_enabled
+            else None,
             has_candidate=lambda: workspace.worktree is not None,
         )
         runtime = TransactionalRuntime(

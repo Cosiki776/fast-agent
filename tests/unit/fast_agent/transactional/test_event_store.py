@@ -16,7 +16,7 @@ from fast_agent.transactional.events import (
     ToolExecutionStarted,
     ToolFailed,
     ToolProposed,
-    ToolResultStored,
+    ToolResultReceived,
     ToolRollbackStarted,
     ToolRolledBack,
     ToolValidated,
@@ -93,9 +93,31 @@ def full_success_path(value: EventIdentity) -> list[ToolEvent]:
         ToolAuthorized(**fields),
         ToolCheckpointed(**fields, checkpoint_id=f"checkpoint-{value.transaction_id}"),
         ToolExecutionStarted(**fields),
-        ToolResultStored(**fields, artifact_id="artifact-success", is_error=False),
+        ToolResultReceived(**fields, is_error=False),
         ToolCommitted(**fields),
     ]
+
+
+def test_received_result_reopens_without_artifact_reference(tmp_path: Path) -> None:
+    path = tmp_path / "received.sqlite3"
+    fields: EventIdentityKwargs = dict(
+        run_id=RunId("received"),
+        transaction_id=TransactionId("tx"),
+        tool_call_id=ToolCallId("call"),
+    )
+    with SQLiteEventStore(path) as store:
+        store.append(
+            ToolProposed(**fields, tool_name="execute", arguments={}, effect=ToolEffect.READ)
+        )
+        store.append(ToolExecutionStarted(**fields))
+        store.append(ToolResultReceived(**fields, is_error=False))
+        store.append(ToolCommitted(**fields))
+    with SQLiteEventStore(path) as store:
+        events = store.events_for_transaction(TransactionId("tx"))
+        event = list(events)[2].event
+        assert isinstance(event, ToolResultReceived)
+        assert event.tool_call_id == "call" and not event.is_error
+        assert store.replay(TransactionId("tx")).state is TransactionState.COMMITTED
 
 
 def validation_failure_path(value: EventIdentity) -> list[ToolEvent]:

@@ -6,9 +6,13 @@ from fast_agent.transactional.checkpoint.promotion import PromotionRejectedError
 from fast_agent.transactional.run_events import (
     PromotionApplied,
     PromotionRejected,
+    RunAbandoned,
     RunAgentCompleted,
     RunFailed,
+    RunForceApplyRequested,
+    RunResumed,
     RunState,
+    RunSuspended,
     RunVerificationBlocked,
     RunVerificationFailed,
     RunVerificationStarted,
@@ -99,6 +103,64 @@ class TransactionalCodingRun:
     def state(self) -> RunState:
         return self._run_events.replay(self.run_id).state
 
+    def resume(self) -> None:
+        self._run_events.append(RunResumed(run_id=self.run_id, reason="/tx-resume"))
+        self._budget.reset()
+
+    def rewind(self, checkpoint_id: str, restore: Callable[[str], str]) -> str:
+        """Invalidate completion before changing files; remain suspended even on failure."""
+        self.require_stopped_tools()
+        self._run_events.append(
+            RunSuspended(run_id=self.run_id, reason=f"Manual rewind requested: {checkpoint_id}")
+        )
+        version = restore(checkpoint_id)
+        self._run_events.append(
+            RunSuspended(
+                run_id=self.run_id, reason=f"Manual rewind completed: {checkpoint_id}; {version}"
+            )
+        )
+        return version
+
+    def require_stopped_tools(self) -> None:
+        """Unconfirmed process termination requires external reconciliation."""
+        for stored in self._run_events.events_for_run(self.run_id):
+            if isinstance(stored.event, RunFailed) and any(
+                marker in stored.event.reason
+                for marker in ("uncertain", "termination could not be confirmed")
+            ):
+                raise TransactionalRunTerminatedError(
+                    "Tool termination was not confirmed; resolve the running process before "
+                    "resetting or applying this workspace."
+                )
+
+    def abandon(self) -> None:
+        if self.state not in {
+            RunState.PROMOTED,
+            RunState.AGENT_COMPLETED,
+            RunState.VERIFIED,
+            RunState.ABANDONED,
+        }:
+            self._run_events.append(RunAbandoned(run_id=self.run_id, reason="new user task"))
+
+    def force_apply(self, promote: Callable[[str], PromotionResult]) -> None:
+        if self._workspace_version is None or self._workspace is None:
+            raise ValueError("No candidate workspace to apply")
+        self._run_events.append(
+            RunForceApplyRequested(run_id=self.run_id, reason="/tx-force-apply")
+        )
+        try:
+            result = promote(self._workspace_version())
+        except Exception as exc:
+            self._run_events.append(RunSuspended(run_id=self.run_id, reason=str(exc)))
+            raise
+        self._run_events.append(
+            PromotionApplied(
+                run_id=self.run_id,
+                workspace_version=result.workspace_version,
+                patch_artifact_id=result.patch_artifact_id,
+            )
+        )
+
     async def call_agent_once(self, call: Callable[[], Awaitable[ResultT]]) -> ResultT:
         self._require_not_blocked()
         if self.state in {
@@ -144,6 +206,8 @@ class TransactionalCodingRun:
             raise
 
     def _require_not_blocked(self) -> None:
+        if self.state in {RunState.SUSPENDED, RunState.ABANDONED}:
+            raise TransactionalRunTerminatedError("Use /tx-resume to continue retained edits")
         if self.state is RunState.VERIFICATION_BLOCKED:
             raise VerificationAdmissionError(
                 "Verification is blocked; candidate edits are retained. "
@@ -350,6 +414,7 @@ class TransactionalCodingRun:
                         patch_artifact_id=exc.patch_artifact_id,
                     )
                 )
+                self._run_events.append(RunSuspended(run_id=self.run_id, reason=exc.reason))
                 raise
             self._run_events.append(
                 PromotionApplied(

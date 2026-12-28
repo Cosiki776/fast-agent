@@ -5,6 +5,7 @@ import json
 import os
 import shutil
 from dataclasses import asdict, dataclass
+from difflib import unified_diff
 from enum import StrEnum
 from pathlib import Path
 from typing import TYPE_CHECKING, NewType
@@ -167,6 +168,62 @@ class CheckpointManager:
         shutil.rmtree(self._checkpoint_dir(checkpoint.checkpoint_id))
         self._references.pop(checkpoint.checkpoint_id, None)
         self._delete_unreferenced_objects(references)
+
+    def diff(self, checkpoint: CheckpointMetadata) -> str:
+        """Preview current files -> checkpoint, without restoring or creating a snapshot."""
+        self._validate_checkpoint(checkpoint)
+        current = {entry.path: entry for entry in self._workspace_files() if entry.exists}
+        saved = {entry.path: entry for entry in checkpoint.files if entry.exists}
+        output = ["Rewind preview: current Worktree -> checkpoint (including saved Git index).\n"]
+        limit = 64 * 1024
+        for path in sorted(current.keys() | saved.keys()):
+            before, after = current.get(path), saved.get(path)
+            if before == after:
+                continue
+            action = "Add" if before is None else "Delete" if after is None else "Modify"
+            output.append(f"\n{action}: {path}\n")
+            if (
+                before is not None
+                and after is not None
+                and (before.kind != after.kind or before.executable != after.executable)
+            ):
+                output.append("Tracking status or executable mode changed.\n")
+            if (before and before.symlink_target is not None) or (
+                after and after.symlink_target is not None
+            ):
+                output.append(
+                    f"Symlink/file change: {before.symlink_target if before else None!r} -> "
+                    f"{after.symlink_target if after else None!r}\n"
+                )
+                continue
+            old = _workspace_path(self.worktree.worktree_path, path).read_bytes() if before else b""
+            new = self._read_object(after.content_sha256) if after and after.content_sha256 else b""
+            if max(len(old), len(new)) > limit or b"\x00" in old or b"\x00" in new:
+                output.append(f"Binary or large file: {len(old)} -> {len(new)} bytes.\n")
+            else:
+                try:
+                    old_text, new_text = old.decode("utf-8"), new.decode("utf-8")
+                except UnicodeDecodeError:
+                    output.append(f"Binary file: {len(old)} -> {len(new)} bytes.\n")
+                else:
+                    output.extend(
+                        line + "\n"
+                        for line in unified_diff(
+                            old_text.splitlines(),
+                            new_text.splitlines(),
+                            fromfile=f"current/{path}" if before else "/dev/null",
+                            tofile=f"checkpoint/{path}" if after else "/dev/null",
+                            lineterm="",
+                        )
+                    )
+                    if old_text.endswith("\n") != new_text.endswith("\n"):
+                        output.append("Final newline differs.\n")
+            if sum(map(len, output)) >= limit:
+                break
+        if len(output) == 1:
+            output.append("No file changes. Rewind also restores the saved Git index.\n")
+        result = "".join(output)
+        return result[:limit] + ("\n[Diff truncated]\n" if len(result) >= limit else "")
 
     def _delete_unreferenced_objects(self, candidates: set[str] | frozenset[str]) -> None:
         retained = set().union(*self._references.values()) if self._references else set()

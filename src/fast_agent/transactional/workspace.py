@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from fast_agent.transactional.checkpoint._git import WorkspaceError
@@ -33,6 +34,7 @@ class RunWorkspace:
         snapshot_manager: WorkspaceSnapshotManager | None,
         snapshot: WorkspaceSnapshot | None,
         worktree_manager: WorktreeManager | None,
+        checkpoint_enabled: bool = True,
     ) -> None:
         self.run_id = run_id
         self.run_root = run_root
@@ -42,6 +44,9 @@ class RunWorkspace:
         self.snapshot = snapshot
         self.worktree_manager = worktree_manager
         self.checkpoints: dict[str, CheckpointMetadata] = {}
+        self.checkpoint_enabled = checkpoint_enabled
+        self.checkpoint_labels: dict[str, str] = {}
+        self._pinned_checkpoints: set[str] = set()
         self.checkpoint_manager = (
             CheckpointManager(worktree, run_root / "checkpoints") if worktree else None
         )
@@ -108,13 +113,28 @@ class RunWorkspace:
         assert self.checkpoint_manager is not None
         return str(self.checkpoint_manager.current_version())
 
-    def save_checkpoint(self) -> str:
+    def save_checkpoint(self, tool_name: str | None = None) -> str:
         if self.checkpoint_manager is None:
             raise RuntimeError("Cannot checkpoint the user's source workspace")
         checkpoint = self.checkpoint_manager.create()
         key = str(checkpoint.checkpoint_id)
         self.checkpoints[key] = checkpoint
+        if tool_name is not None:
+            self.checkpoint_labels[key] = f"{datetime.now(UTC).isoformat()}  before {tool_name}"
+            self._pinned_checkpoints.add(key)
+            self._trim_checkpoints()
         return key
+
+    def require_checkpoint(self, checkpoint_id: str) -> CheckpointMetadata:
+        if checkpoint_id not in self.checkpoint_labels:
+            raise ValueError("Unknown or released checkpoint; use /tx-checkpoints for retained IDs")
+        return self.checkpoints[checkpoint_id]
+
+    def _trim_checkpoints(self) -> None:
+        # Keep ten recent tool checkpoints, plus any still needed by automatic recovery.
+        for key in list(self.checkpoint_labels)[:-10]:
+            if key not in self._pinned_checkpoints:
+                self._delete_checkpoint(key)
 
     def restore_checkpoint(self, checkpoint_id: str) -> str:
         if self.checkpoint_manager is None:
@@ -122,18 +142,27 @@ class RunWorkspace:
         return str(self.checkpoint_manager.restore(self.checkpoints[checkpoint_id]))
 
     def release_checkpoint(self, checkpoint_id: str) -> None:
+        if checkpoint_id in self.checkpoint_labels:
+            self._pinned_checkpoints.discard(checkpoint_id)
+            self._trim_checkpoints()
+        else:
+            self._delete_checkpoint(checkpoint_id)
+
+    def _delete_checkpoint(self, checkpoint_id: str) -> None:
         if self.checkpoint_manager is None:
             raise RuntimeError("Cannot release a checkpoint for the user's source workspace")
         checkpoint = self.checkpoints[checkpoint_id]
         self.checkpoint_manager.release(checkpoint)
         del self.checkpoints[checkpoint_id]
+        self.checkpoint_labels.pop(checkpoint_id, None)
+        self._pinned_checkpoints.discard(checkpoint_id)
 
     def release_all_checkpoints(self) -> None:
         """Best-effort cleanup for rollback points at the end of a Run."""
 
         for checkpoint_id in tuple(self.checkpoints):
             try:
-                self.release_checkpoint(checkpoint_id)
+                self._delete_checkpoint(checkpoint_id)
             except (OSError, WorkspaceError):
                 continue
 

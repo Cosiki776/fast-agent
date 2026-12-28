@@ -2838,6 +2838,13 @@ class ShellRuntime:
             shutil.rmtree(self._retained_output_directory, ignore_errors=True)
             self._retained_output_directory = None
 
+    async def require_idle_workspace(self) -> None:
+        """Do not replace files while a managed or persistent process is writing."""
+        if any(process.status == "running" for process in await self.process_snapshots()):
+            raise RuntimeError(
+                "Stop running shell processes before continuing or replacing the workspace"
+            )
+
     async def execute_shell(
         self,
         command: str,

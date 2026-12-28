@@ -19,6 +19,8 @@ from fast_agent.transactional.storage.artifact_store import FileArtifactStore
 if TYPE_CHECKING:
     from pathlib import Path
 
+    from fast_agent.transactional.checkpoint.snapshot import AgentDelta
+
 
 def _git(root: Path, *args: str) -> str:
     return subprocess.run(
@@ -46,6 +48,42 @@ def _run(tmp_path: Path):
     snapshots.materialize(snapshot, worktree)
     artifacts = FileArtifactStore(tmp_path / "artifacts")
     return source, snapshots, snapshot, worktree, artifacts
+
+
+def test_force_apply_replaces_concurrent_source_changes(tmp_path: Path) -> None:
+    source, snapshots, snapshot, worktree, artifacts = _run(tmp_path)
+    worktree.worktree_path.joinpath("modify.txt").write_text("candidate")
+    source.joinpath("modify.txt").write_text("concurrent")
+    source.joinpath("user-added.txt").write_text("discard this")
+    promoter = WorkspacePromoter(snapshots, snapshot, worktree, artifacts)
+    version = str(snapshots.worktree_version(snapshot, worktree))
+    with pytest.raises(PromotionRejectedError):
+        promoter.promote(version)
+    promoter.force_apply(version)
+    assert source.joinpath("modify.txt").read_text() == "candidate"
+    assert not source.joinpath("user-added.txt").exists()
+
+
+def test_force_apply_failure_restores_concurrent_source(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source, snapshots, snapshot, worktree, artifacts = _run(tmp_path)
+    worktree.worktree_path.joinpath("modify.txt").write_text("candidate")
+    source.joinpath("modify.txt").write_text("concurrent")
+    source.joinpath("user-added.txt").write_text("keep on failure")
+    original_apply = WorkspacePromoter._apply
+
+    def fail_after_apply(self: WorkspacePromoter, delta: AgentDelta) -> None:
+        original_apply(self, delta)
+        raise OSError("injected write failure")
+
+    monkeypatch.setattr(WorkspacePromoter, "_apply", fail_after_apply)
+    version = str(snapshots.worktree_version(snapshot, worktree))
+    with pytest.raises(OSError, match="injected"):
+        WorkspacePromoter(snapshots, snapshot, worktree, artifacts).force_apply(version)
+    assert source.joinpath("modify.txt").read_text() == "concurrent"
+    assert source.joinpath("user-added.txt").read_text() == "keep on failure"
 
 
 def test_promotion_applies_exact_verified_agent_delta(tmp_path: Path) -> None:

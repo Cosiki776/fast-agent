@@ -13,7 +13,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterable
 
     from fast_agent.transactional.execution import ToolExecutionRequest
-    from fast_agent.transactional.storage.artifact_store import ArtifactId
+    from fast_agent.transactional.models import ToolCallId
 
 
 _DEFAULT_MAX_RESULT_BYTES = 8 * 1024
@@ -24,13 +24,13 @@ _EXIT_CODE_PATTERN = re.compile(r"process exit code was (-?\d+)\s*$")
 
 
 class ToolResultReducer(Protocol):
-    """Reduce one persisted tool result before it enters model history."""
+    """Reduce one received tool result before it enters model history."""
 
     def __call__(
         self,
         request: ToolExecutionRequest,
         result: CallToolResult,
-        artifact_id: ArtifactId,
+        tool_call_id: ToolCallId,
         /,
     ) -> CallToolResult: ...
 
@@ -59,7 +59,7 @@ class CodingToolResultReducer:
         self,
         request: ToolExecutionRequest,
         result: CallToolResult,
-        artifact_id: ArtifactId,
+        tool_call_id: ToolCallId,
         /,
     ) -> CallToolResult:
         text = _result_text(result)
@@ -78,14 +78,14 @@ class CodingToolResultReducer:
         return _reduced_result(
             result,
             summary,
-            artifact_id=artifact_id,
+            tool_call_id=tool_call_id,
             max_result_bytes=self.limits.max_result_bytes,
         )
 
 
 def bounded_fallback_result(
     result: CallToolResult,
-    artifact_id: ArtifactId,
+    tool_call_id: ToolCallId,
     *,
     max_result_bytes: int = _DEFAULT_MAX_RESULT_BYTES,
 ) -> CallToolResult:
@@ -96,7 +96,7 @@ def bounded_fallback_result(
     return _reduced_result(
         result,
         summary,
-        artifact_id=artifact_id,
+        tool_call_id=tool_call_id,
         max_result_bytes=max_result_bytes,
     )
 
@@ -172,10 +172,10 @@ def _reduced_result(
     result: CallToolResult,
     summary: str,
     *,
-    artifact_id: ArtifactId,
+    tool_call_id: ToolCallId,
     max_result_bytes: int,
 ) -> CallToolResult:
-    reference = f"output_artifact: {artifact_id}"
+    reference = f"tool_call_id: {tool_call_id}"
     text = _fit_with_reference(summary, reference, max_result_bytes)
     return result.model_copy(
         update={

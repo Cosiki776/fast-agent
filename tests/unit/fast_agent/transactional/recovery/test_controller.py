@@ -122,12 +122,21 @@ def test_repeated_read_failure_returns_control_without_more_recovery_budget() ->
     assert budget.snapshot.recovery_attempts == 0
 
 
-def test_repeated_write_without_checkpoint_continues() -> None:
-    controller = RecoveryController()
-    for _ in range(3):
-        decision = controller.decide(_request(), ToolEffect.WORKSPACE_WRITE, _failed_result(), None)
-        assert decision.action is RecoveryAction.CONTINUE
-        assert decision.checkpoint_id is None
+def test_repeated_write_without_checkpoint_replans_then_exhausts_budget() -> None:
+    budget = RunBudgetTracker(RunBudgetLimits(max_recovery_attempts=1))
+    controller = RecoveryController(run_budget=budget)
+    assert (
+        controller.decide(_request(), ToolEffect.WORKSPACE_WRITE, _failed_result(), None).action
+        is RecoveryAction.CONTINUE
+    )
+    decision = controller.decide(_request(), ToolEffect.WORKSPACE_WRITE, _failed_result(), None)
+    assert decision.action is RecoveryAction.REPLAN
+    assert decision.checkpoint_id is None
+    controller.reset_failures()
+    controller.decide(_request(), ToolEffect.WORKSPACE_WRITE, _failed_result(), None)
+    decision = controller.decide(_request(), ToolEffect.WORKSPACE_WRITE, _failed_result(), None)
+    assert decision.action is RecoveryAction.ABORT
+    assert decision.budget_exhausted
 
 
 def test_validation_failure_returns_control_without_retry_or_rollback() -> None:

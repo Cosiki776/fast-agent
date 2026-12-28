@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import json
 from typing import TYPE_CHECKING
 
 import pytest
@@ -11,9 +10,9 @@ from fast_agent.agents.mcp_agent import McpAgent
 from fast_agent.config import Settings, ShellSettings
 from fast_agent.context import Context
 from fast_agent.transactional.coordinator import TransactionCoordinator
-from fast_agent.transactional.events import ToolEventKind, ToolResultStored
+from fast_agent.transactional.events import ToolEventKind, ToolResultReceived
 from fast_agent.transactional.models import RunId, TransactionId
-from fast_agent.transactional.storage.artifact_store import ArtifactId, FileArtifactStore
+from fast_agent.transactional.storage.artifact_store import FileArtifactStore
 from fast_agent.transactional.storage.event_store import SQLiteEventStore
 from fast_agent.types import PromptMessageExtended
 
@@ -77,7 +76,7 @@ def _event_kinds(event_store: SQLiteEventStore) -> list[ToolEventKind]:
 
 
 @pytest.mark.asyncio
-async def test_real_write_tool_commits_after_raw_result_is_stored(tmp_path: Path) -> None:
+async def test_real_write_tool_commits_with_result_in_message_only(tmp_path: Path) -> None:
     agent, event_store, artifact_store = _agent(tmp_path)
     output_path = tmp_path / "generated" / "notes.txt"
     try:
@@ -96,14 +95,15 @@ async def test_real_write_tool_commits_after_raw_result_is_stored(tmp_path: Path
         assert _event_kinds(event_store) == [
             ToolEventKind.PROPOSED,
             ToolEventKind.EXECUTION_STARTED,
-            ToolEventKind.RESULT_STORED,
+            ToolEventKind.RESULT_RECEIVED,
             ToolEventKind.COMMITTED,
         ]
         events = [item.event for item in event_store.events_for_transaction(TRANSACTION_ID)]
         assert {event.tool_call_id for event in events} == {"write-call"}
         stored = events[2]
-        assert isinstance(stored, ToolResultStored)
-        raw_result = json.loads(artifact_store.read(ArtifactId(stored.artifact_id)).decode("utf-8"))
+        assert isinstance(stored, ToolResultReceived)
+        assert not list((artifact_store.root / "objects").rglob("*"))
+        raw_result = tool_result.model_dump(by_alias=True, exclude_none=True)
         assert raw_result["isError"] is False
         assert raw_result["content"] == [
             {
@@ -155,7 +155,7 @@ async def test_denied_write_returns_tool_result_without_touching_workspace(
 
 
 @pytest.mark.asyncio
-async def test_failed_read_returns_stored_error_result(tmp_path: Path) -> None:
+async def test_failed_read_returns_error_without_duplicate_storage(tmp_path: Path) -> None:
     agent, event_store, artifact_store = _agent(tmp_path)
     missing_path = tmp_path / "missing.txt"
     try:
@@ -169,13 +169,14 @@ async def test_failed_read_returns_stored_error_result(tmp_path: Path) -> None:
         assert _event_kinds(event_store) == [
             ToolEventKind.PROPOSED,
             ToolEventKind.EXECUTION_STARTED,
-            ToolEventKind.RESULT_STORED,
+            ToolEventKind.RESULT_RECEIVED,
             ToolEventKind.FAILED,
         ]
         events = [item.event for item in event_store.events_for_transaction(TRANSACTION_ID)]
         stored = events[2]
-        assert isinstance(stored, ToolResultStored)
-        raw_result = json.loads(artifact_store.read(ArtifactId(stored.artifact_id)).decode("utf-8"))
+        assert isinstance(stored, ToolResultReceived)
+        assert not list((artifact_store.root / "objects").rglob("*"))
+        raw_result = tool_result.model_dump(by_alias=True, exclude_none=True)
         assert raw_result["isError"] is True
         assert "missing.txt" in raw_result["content"][0]["text"]
     finally:

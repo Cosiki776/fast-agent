@@ -14,7 +14,7 @@ from fast_agent.transactional.events import (
     ToolExecutionStarted,
     ToolFailed,
     ToolProposed,
-    ToolResultStored,
+    ToolResultReceived,
     ToolRollbackStarted,
     ToolRolledBack,
     ToolValidated,
@@ -65,11 +65,10 @@ def test_replay_minimal_vertical_slice_commits() -> None:
             transaction_id=IDENTITY.transaction_id,
             tool_call_id=IDENTITY.tool_call_id,
         ),
-        ToolResultStored(
+        ToolResultReceived(
             run_id=IDENTITY.run_id,
             transaction_id=IDENTITY.transaction_id,
             tool_call_id=IDENTITY.tool_call_id,
-            artifact_id="artifact-1",
             is_error=False,
         ),
         ToolCommitted(
@@ -114,11 +113,10 @@ def test_replay_full_governed_path_commits() -> None:
             transaction_id=IDENTITY.transaction_id,
             tool_call_id=IDENTITY.tool_call_id,
         ),
-        ToolResultStored(
+        ToolResultReceived(
             run_id=IDENTITY.run_id,
             transaction_id=IDENTITY.transaction_id,
             tool_call_id=IDENTITY.tool_call_id,
-            artifact_id="artifact-1",
             is_error=False,
         ),
         ToolCommitted(
@@ -269,11 +267,10 @@ def test_terminal_state_rejects_more_events(terminal_event: ToolEvent) -> None:
                 transaction_id=IDENTITY.transaction_id,
                 tool_call_id=IDENTITY.tool_call_id,
             ),
-            ToolResultStored(
+            ToolResultReceived(
                 run_id=IDENTITY.run_id,
                 transaction_id=IDENTITY.transaction_id,
                 tool_call_id=IDENTITY.tool_call_id,
-                artifact_id="artifact-1",
                 is_error=False,
             ),
             terminal_event,

@@ -75,6 +75,7 @@ compaction:
 #   mode: coding
 #   shell_terminal_timeout_seconds: 300
 #   keep_worktree: true
+#   checkpoint_enabled: true # false: replan on repeated failures without file rollback
 #   max_tool_calls: 80
 #   max_llm_calls: 20
 #   max_wall_time_seconds: 1800

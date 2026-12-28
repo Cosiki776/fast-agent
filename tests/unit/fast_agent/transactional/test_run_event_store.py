@@ -7,7 +7,7 @@ from fast_agent.transactional.events import (
     ToolCommitted,
     ToolExecutionStarted,
     ToolProposed,
-    ToolResultStored,
+    ToolResultReceived,
 )
 from fast_agent.transactional.models import RunId, ToolCallId, ToolEffect, TransactionId
 from fast_agent.transactional.run_events import (
@@ -34,6 +34,27 @@ class _ToolIdentity(TypedDict):
     run_id: RunId
     transaction_id: TransactionId
     tool_call_id: ToolCallId
+
+
+def test_user_intervention_events_survive_reopening(tmp_path: Path) -> None:
+    from fast_agent.transactional.run_events import (
+        RunAbandoned,
+        RunForceApplyRequested,
+        RunResumed,
+        RunSuspended,
+    )
+
+    path = tmp_path / "events.sqlite3"
+    with SQLiteRunEventStore(path) as store:
+        store.append(RunStarted(run_id=RUN_ID, profile="full"))
+        store.append(RunSuspended(run_id=RUN_ID, reason="source changed"))
+        store.append(RunResumed(run_id=RUN_ID, reason="/tx-resume"))
+        assert store.replay(RUN_ID).state is RunState.ACTIVE
+        store.append(RunForceApplyRequested(run_id=RUN_ID, reason="/tx-force-apply"))
+        store.append(RunSuspended(run_id=RUN_ID, reason="write failed"))
+        store.append(RunAbandoned(run_id=RUN_ID, reason="new task"))
+    with SQLiteRunEventStore(path) as store:
+        assert store.replay(RUN_ID).state is RunState.ABANDONED
 
 
 def test_run_events_round_trip_and_project_recovery_state(tmp_path: Path) -> None:
@@ -109,7 +130,7 @@ def test_schema_v1_migrates_without_losing_tool_events(tmp_path: Path) -> None:
             )
         )
         store.append(ToolExecutionStarted(**identity))
-        store.append(ToolResultStored(**identity, artifact_id="artifact-1", is_error=False))
+        store.append(ToolResultReceived(**identity, is_error=False))
         store.append(ToolCommitted(**identity))
 
     connection = sqlite3.connect(path)
@@ -123,7 +144,7 @@ def test_schema_v1_migrates_without_losing_tool_events(tmp_path: Path) -> None:
         assert [item.event.kind for item in migrated.events_for_transaction(transaction_id)] == [
             ToolProposed.kind,
             ToolExecutionStarted.kind,
-            ToolResultStored.kind,
+            ToolResultReceived.kind,
             ToolCommitted.kind,
         ]
     with SQLiteRunEventStore(path) as run_events:

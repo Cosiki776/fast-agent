@@ -26,9 +26,9 @@ from fast_agent.transactional.context.reducers import (
     ToolResultReducer,
 )
 from fast_agent.transactional.coordinator import TransactionCoordinator
-from fast_agent.transactional.events import ToolResultStored
-from fast_agent.transactional.models import RunId, TransactionId
-from fast_agent.transactional.storage.artifact_store import ArtifactId, FileArtifactStore
+from fast_agent.transactional.events import ToolResultReceived
+from fast_agent.transactional.models import RunId, ToolCallId, TransactionId
+from fast_agent.transactional.storage.artifact_store import FileArtifactStore
 from fast_agent.transactional.storage.event_store import SQLiteEventStore
 from fast_agent.types import PromptMessageExtended
 
@@ -45,16 +45,18 @@ class _TimedReducer:
     def __init__(self, reducer: ToolResultReducer) -> None:
         self._reducer = reducer
         self.latency_seconds: float | None = None
+        self.input_bytes = b""
 
     def __call__(
         self,
         request: ToolExecutionRequest,
         result: CallToolResult,
-        artifact_id: ArtifactId,
+        tool_call_id: ToolCallId,
         /,
     ) -> CallToolResult:
+        self.input_bytes = result.model_dump_json(by_alias=True, exclude_none=True).encode("utf-8")
         started_at = time.perf_counter()
-        reduced = self._reducer(request, result, artifact_id)
+        reduced = self._reducer(request, result, tool_call_id)
         self.latency_seconds = time.perf_counter() - started_at
         return reduced
 
@@ -147,9 +149,17 @@ async def test_runner_collects_reducer_metrics_from_real_shell_result(tmp_path: 
             stored = next(
                 item.event
                 for item in event_store.events_for_transaction(TRANSACTION_ID)
-                if isinstance(item.event, ToolResultStored)
+                if isinstance(item.event, ToolResultReceived)
             )
-            raw_artifact = artifact_store.read(ArtifactId(stored.artifact_id))
+            assert stored.tool_call_id == TOOL_CALL_ID
+            assert not list((artifact_store.root / "objects").rglob("*"))
+            raw_artifact = (
+                timed_reducer.input_bytes
+                if timed_reducer
+                else visible_result.model_dump_json(by_alias=True, exclude_none=True).encode(
+                    "utf-8"
+                )
+            )
             artifact_payloads[profile] = raw_artifact
             return BenchmarkObservation(
                 verification_command_passed=True,
@@ -178,7 +188,7 @@ async def test_runner_collects_reducer_metrics_from_real_shell_result(tmp_path: 
     assert "exit_code: 1" in reducer_text
     assert "tests/test_order.py::test_cutoff" in reducer_text
     assert "AssertionError: cutoff rejected" in reducer_text
-    assert "output_artifact:" in reducer_text
+    assert "tool_call_id:" in reducer_text
     assert raw_marker.encode() in artifact_payloads[BenchmarkProfile.REDUCER]
     assert result.reducer.model_visible_output_bytes < result.baseline.model_visible_output_bytes
     assert result.baseline.reducer_latency_seconds is None

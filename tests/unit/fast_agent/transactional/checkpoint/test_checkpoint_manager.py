@@ -50,6 +50,24 @@ def _worktree(tmp_path: Path) -> tuple[Path, CheckpointManager]:
     return worktree.worktree_path, CheckpointManager(worktree, tmp_path / "checkpoints")
 
 
+def test_diff_previews_rewind_without_changing_files(tmp_path: Path) -> None:
+    root, manager = _worktree(tmp_path)
+    (root / "deleted.txt").write_text("restore me\n")
+    checkpoint = manager.create()
+    (root / "deleted.txt").unlink()
+    (root / "tracked.txt").write_text("modified\n")
+    (root / "added.txt").write_text("remove me\n")
+    (root / "binary").write_bytes(b"\x00\xff")
+    version = manager.current_version()
+    diff = manager.diff(checkpoint)
+    assert "-modified\n+baseline" in diff
+    assert "+restore me" in diff and "-remove me" in diff
+    assert "Binary or large file" in diff
+    assert manager.current_version() == version
+    manager.restore(checkpoint)
+    assert "No file changes" in manager.diff(checkpoint)
+
+
 def test_checkpoint_restores_tracked_untracked_delete_and_rename(tmp_path: Path) -> None:
     root, manager = _worktree(tmp_path)
     (root / "tracked.txt").write_text("checkpoint version\n", encoding="utf-8")

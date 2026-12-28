@@ -26,6 +26,98 @@ from fast_agent.ui.display_suppression import suppress_interactive_display
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+async def test_session_reuses_candidate_and_explicitly_resumes_or_applies(tmp_path: Path) -> None:
+    from fast_agent.transactional.run_events import RunState
+    from fast_agent.transactional.verification import VerificationAdmissionError
+    from fast_agent.ui.prompt.parser import parse_special_input
+
+    repository = _git_repository(tmp_path / "repository")
+    old_settings = get_settings()
+    try:
+        fast, _, _ = _fast_agent(
+            tmp_path,
+            profile=TransactionalProfile.FULL,
+            workspace=repository,
+            verification_command="sudo true",
+            keep_worktree=False,
+        )
+        with suppress_interactive_display():
+            async with fast.harness() as harness:
+                session = await harness.session("reuse-candidate", agent_name="main")
+                agent = cast("McpAgent", session.agent_app["main"])
+                agent._llm = _OneCommandThenDoneLlm("printf candidate > result.txt")
+                with pytest.raises(VerificationAdmissionError):
+                    await session.send("Create result.txt")
+                first = session.transactional_runtime
+                assert first is not None and first.worktree is not None
+                path = first.worktree.worktree_path
+                first.budget.record_artifact_output(100000)
+                agent._llm = _OneCommandThenDoneLlm("printf repaired >> result.txt")
+                assert parse_special_input("/tx-resume repair") == "/tx-resume repair"
+                with pytest.raises(VerificationAdmissionError):
+                    await session.send("/tx-resume repair")
+                assert session.transactional_runtime is first
+                assert path.joinpath("result.txt").read_text() == "candidaterepaired"
+                assert first.budget.snapshot.artifact_output_bytes < 100000
+                assert first.workspace_state is not None
+                checkpoint_id = next(reversed(first.workspace_state.checkpoint_labels))
+                listing = await session.send("/tx-checkpoints")
+                assert checkpoint_id in listing and "before" in listing
+                before_preview = first.budget.snapshot
+                diff = await session.send(f"/tx-diff {checkpoint_id}")
+                assert "-candidaterepaired" in diff and "+candidate" in diff
+                assert first.budget.snapshot == before_preview
+                with pytest.raises(ValueError, match="Unknown or released"):
+                    await session.send("/tx-rewind nonexistent")
+                for command in (
+                    "/tx-checkpoints",
+                    f"/tx-diff {checkpoint_id}",
+                    f"/tx-rewind {checkpoint_id}",
+                ):
+                    assert parse_special_input(command) == command
+                await session.send(f"/tx-rewind {checkpoint_id}")
+                assert first.controller is not None
+                assert first.controller.state is RunState.SUSPENDED
+                assert path.joinpath("result.txt").read_text() == "candidate"
+                assert not repository.joinpath("result.txt").exists()
+                assert "Previous tool results" in str(agent.message_history[-1])
+                agent._llm = _OneCommandThenDoneLlm("printf repaired >> result.txt")
+                with pytest.raises(VerificationAdmissionError):
+                    await session.send("/tx-resume finish after rewind")
+                assert path.joinpath("result.txt").read_text() == "candidaterepaired"
+                repository.joinpath("user.txt").write_text("concurrent")
+                assert parse_special_input("/tx-force-apply") == "/tx-force-apply"
+                await session.send("/tx-force-apply")
+                assert repository.joinpath("result.txt").read_text() == "candidaterepaired"
+                assert not repository.joinpath("user.txt").exists()
+                assert first.controller is not None and first.controller.state is RunState.PROMOTED
+                with pytest.raises(ValueError, match="Cannot rewind"):
+                    await session.send(f"/tx-rewind {checkpoint_id}")
+                assert path.joinpath("result.txt").read_text() == "candidaterepaired"
+
+                repository.joinpath("latest.txt").write_text("new source")
+                agent._llm = _OneCommandThenDoneLlm("printf discarded > abandoned.txt")
+                with pytest.raises(VerificationAdmissionError):
+                    await session.send("New task")
+                second = session.transactional_runtime
+                assert second is not None and second.worktree is not None
+                assert second.run_id != first.run_id
+                assert not first.workspace_state.checkpoints
+                assert second.worktree.worktree_path == path
+                assert path.joinpath("latest.txt").read_text() == "new source"
+
+                agent._llm = _OneCommandThenDoneLlm("printf next > next.txt")
+                with pytest.raises(VerificationAdmissionError):
+                    await session.send("Another new task")
+                assert not path.joinpath("abandoned.txt").exists()
+                assert path.joinpath("next.txt").read_text() == "next"
+                assert not repository.joinpath("next.txt").exists()
+    finally:
+        update_global_settings(old_settings)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 @pytest.mark.parametrize("concurrent_change", [False, True])
 @pytest.mark.parametrize("repair_needed", [False, True])
 async def test_blocked_verification_retries_same_candidate(
@@ -62,8 +154,6 @@ async def test_blocked_verification_retries_same_candidate(
                 assert not (repository / "result.txt").exists()
                 usage = runtime.budget.snapshot
                 history = list(agent.message_history)
-                with pytest.raises(VerificationAdmissionError):
-                    await session.send("continue")
                 with pytest.raises(VerificationAdmissionError):
                     await session.send("/tx-verify sudo true")
                 assert runtime.controller.state is RunState.VERIFICATION_BLOCKED
@@ -542,7 +632,7 @@ async def test_full_harness_promotes_without_fixed_verification_and_cleans_workt
                 worktree_path = runtime.worktree.worktree_path
 
         assert worktree_path is not None
-        assert not worktree_path.exists()
+        assert worktree_path.exists() is (stop_reason is LlmStopReason.MAX_TOKENS)
     finally:
         update_global_settings(old_settings)
 
@@ -589,7 +679,7 @@ async def test_full_session_starts_fresh_runs_without_losing_conversation(
                 second = session.transactional_runtime
                 assert second is not None and second.controller is not None
                 assert second.run_id != first.run_id
-                assert second.workspace != first.workspace
+                assert second.workspace == first.workspace
                 assert second.budget is not first.budget
                 assert first.budget.snapshot.llm_calls == previous_budget.llm_calls
                 assert first.budget.snapshot.tool_calls == previous_budget.tool_calls
@@ -605,7 +695,7 @@ async def test_full_session_starts_fresh_runs_without_losing_conversation(
                     for message in llm.final_request
                 )
                 assert (repository / "result.txt").read_text() == "firstuser edit\n"
-                assert not first.workspace.exists()
+                assert first.workspace.exists()
                 assert second.run_event_store is not None
                 kinds = [
                     item.event.kind for item in second.run_event_store.events_for_run(second.run_id)

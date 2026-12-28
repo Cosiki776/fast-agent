@@ -550,6 +550,36 @@ def _discovery_top_level_catalog() -> tuple[CommandIndexEntry, ...]:
             examples=["/resume 1"],
         ),
         _simple_command_entry(
+            "tx-resume",
+            summary="Continue retained candidate edits with a fresh execution budget",
+            usage="/tx-resume [instruction]",
+            examples=["/tx-resume fix the failing test"],
+        ),
+        _simple_command_entry(
+            "tx-checkpoints",
+            summary="List retained pre-tool checkpoints for the current task",
+            usage="/tx-checkpoints",
+            examples=["/tx-checkpoints"],
+        ),
+        _simple_command_entry(
+            "tx-diff",
+            summary="Preview changes from the current Worktree to a checkpoint",
+            usage="/tx-diff <id>",
+            examples=["/tx-diff <id>"],
+        ),
+        _simple_command_entry(
+            "tx-rewind",
+            summary="Restore a retained checkpoint and suspend the candidate",
+            usage="/tx-rewind <id>",
+            examples=["/tx-rewind <id>"],
+        ),
+        _simple_command_entry(
+            "tx-force-apply",
+            summary="Apply the retained candidate, overwriting concurrent workspace changes",
+            usage="/tx-force-apply",
+            examples=["/tx-force-apply"],
+        ),
+        _simple_command_entry(
             "save",
             summary="Shortcut for /history save",
             usage="/save [file]",

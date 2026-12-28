@@ -41,7 +41,7 @@ class TransactionState(StrEnum):
     CHECKPOINTED = "checkpointed"
     CHECKPOINT_FAILED = "checkpoint_failed"
     EXECUTING = "executing"
-    RESULT_STORED = "result_stored"
+    RESULT_RECEIVED = "result_received"
     COMMITTED = "committed"
     VALIDATION_FAILED = "validation_failed"
     DENIED = "denied"

@@ -6,7 +6,7 @@ import os
 import shlex
 import shutil
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -47,6 +47,10 @@ class PromotionRejectedError(WorkspaceChangedError):
                     f"Promotion rejected: {reason}",
                     f"Patch artifact: {patch_artifact_id}",
                     f"Agent result retained at: {worktree_path}",
+                    (
+                        "Use /tx-resume to continue or /tx-force-apply to overwrite source changes. "
+                        "A new ordinary task discards this candidate."
+                    ),
                     "Review commands:",
                     f"  git -C {quoted_worktree} status --short",
                     f"  git -C {quoted_worktree} diff --no-ext-diff",
@@ -101,6 +105,21 @@ class WorkspacePromoter:
             self._restore(delta)
             raise
         return PromotionResult(promoted_version, patch.artifact_id)
+
+    def force_apply(self, candidate_version: str) -> PromotionResult:
+        """Explicit user override, backed by a fresh source snapshot for failure recovery."""
+        if (
+            str(self._snapshots.worktree_version(self._snapshot, self._worktree))
+            != candidate_version
+        ):
+            raise WorkspaceError("Candidate changed before force apply")
+        current = self._snapshots.capture()
+        candidate = replace(self._worktree, baseline_commit=current.base_commit)
+        promoter = WorkspacePromoter(self._snapshots, current, candidate, self._artifacts)
+        version = str(self._snapshots.worktree_version(current, candidate))
+        # Compare against the newly captured source, deliberately accepting changes
+        # made since the original task baseline. Keep the ordinary apply/restore path.
+        return promoter.promote(version)
 
     def _apply(self, delta: AgentDelta) -> None:
         source = self._snapshot.source_root

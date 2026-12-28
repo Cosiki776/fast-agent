@@ -66,6 +66,100 @@ class _AllowOnceHandler:
         return ToolPermissionResult.allow()
 
 
+def test_checkpoint_history_retains_pinned_points_and_releases_on_close(tmp_path: Path) -> None:
+    repository = _repository(tmp_path)
+    run_id = RunId("history")
+    worktree = WorktreeManager(repository, tmp_path / "worktrees").create(run_id)
+    runtime = TransactionalRuntimeAssembler(
+        TransactionalSettings(profile=TransactionalProfile.FULL), tmp_path / "runtime"
+    ).assemble(run_id=run_id, worktree=worktree)
+    assert runtime is not None and runtime.workspace_state is not None
+    workspace = runtime.workspace_state
+    try:
+        pinned = workspace.save_checkpoint("write_text_file")
+        for index in range(12):
+            workspace.path.joinpath("tracked.txt").write_text(str(index))
+            key = workspace.save_checkpoint("write_text_file")
+            workspace.release_checkpoint(key)
+        assert len(workspace.checkpoint_labels) == 11
+        workspace.restore_checkpoint(pinned)
+        assert workspace.path.joinpath("tracked.txt").read_text() == "baseline\n"
+        workspace.release_checkpoint(pinned)
+        assert len(workspace.checkpoint_labels) == 10
+        with pytest.raises(ValueError, match="released"):
+            workspace.require_checkpoint(pinned)
+        temporary = workspace.save_checkpoint()
+        workspace.release_checkpoint(temporary)
+        assert temporary not in workspace.checkpoints
+    finally:
+        runtime.close()
+    assert not workspace.checkpoints
+    assert not list(workspace.run_root.joinpath("checkpoints").rglob("manifest.json"))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_checkpoint_switch_controls_recovery_and_budget(
+    tmp_path: Path, enabled: bool
+) -> None:
+    from fast_agent.transactional.events import ToolCheckpointed
+    from fast_agent.transactional.execution import ToolExecutionAbortedError
+
+    repository = _repository(tmp_path)
+    snapshots = WorkspaceSnapshotManager(repository, tmp_path / "snapshots")
+    trees = WorktreeManager(repository, tmp_path / "worktrees")
+    runtime = TransactionalRuntimeAssembler(
+        TransactionalSettings(
+            profile=TransactionalProfile.FULL, checkpoint_enabled=enabled, max_recovery_attempts=1
+        ),
+        tmp_path / "runtime",
+    ).assemble(snapshot_manager=snapshots, worktree_manager=trees)
+    assert runtime is not None
+
+    async def failing_write() -> ToolExecutionOutcome:
+        assert runtime.workspace is not None
+        (runtime.workspace / "tracked.txt").write_text("partial change")
+        return ToolExecutionOutcome(
+            result=CallToolResult(
+                content=[TextContent(type="text", text="same assertion failed")],
+                is_error=True,
+            )
+        )
+
+    def request(index: int) -> ToolExecutionRequest:
+        return ToolExecutionRequest(
+            run_id=runtime.run_id,
+            tool_call_id=ToolCallId(str(index)),
+            tool_name="write_text_file",
+            arguments={"path": "tracked.txt", "content": "partial change"},
+        )
+
+    try:
+        await runtime.coordinator.coordinate(request(1), failing_write)
+        outcome = await runtime.coordinator.coordinate(request(2), failing_write)
+        assert outcome.result.structured_content is not None
+        handoff = outcome.result.structured_content["handoff"]
+        assert handoff["rolled_back"] is enabled
+        assert "different" in handoff["required_next_step"]
+        assert runtime.workspace is not None
+        assert (runtime.workspace / "tracked.txt").read_text() == (
+            "baseline\n" if enabled else "partial change"
+        )
+        assert (
+            any(
+                isinstance(item.event, ToolCheckpointed)
+                for item in runtime.event_store.events_for_run(runtime.run_id)
+            )
+            is enabled
+        )
+        await runtime.coordinator.coordinate(request(3), failing_write)
+        with pytest.raises(ToolExecutionAbortedError, match="recovery attempts"):
+            await runtime.coordinator.coordinate(request(4), failing_write)
+        assert runtime.controller is not None and runtime.controller.state is RunState.FAILED
+    finally:
+        runtime.close()
+
+
 def test_baseline_assembles_no_transactional_components(tmp_path: Path) -> None:
     runtime_root = tmp_path / "runtime"
     assembler = TransactionalRuntimeAssembler(TransactionalSettings(), runtime_root)
@@ -279,9 +373,13 @@ async def test_full_profile_verifies_and_promotes_agent_workspace(tmp_path: Path
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("checkpoint_enabled", [True, False])
 async def test_full_profile_discards_verification_side_effects_before_promotion(
     tmp_path: Path,
+    checkpoint_enabled: bool,
 ) -> None:
+    from fast_agent.transactional.run_controller import VerificationWorkspaceChangedError
+
     repository = _repository(tmp_path)
     run_id = RunId("full-verification-side-effect")
     snapshots = WorkspaceSnapshotManager(repository, tmp_path / "snapshots")
@@ -292,6 +390,7 @@ async def test_full_profile_discards_verification_side_effects_before_promotion(
     runtime = TransactionalRuntimeAssembler(
         TransactionalSettings(
             profile=TransactionalProfile.FULL,
+            checkpoint_enabled=checkpoint_enabled,
             verification=VerificationSpec(
                 command="test -f result.txt && touch verification-report.txt",
                 timeout_seconds=5,
@@ -313,6 +412,15 @@ async def test_full_profile_discards_verification_side_effects_before_promotion(
             worktree.worktree_path.joinpath("result.txt").write_text("agent\n", encoding="utf-8")
             return "done"
 
+        if not checkpoint_enabled:
+            with pytest.raises(VerificationWorkspaceChangedError):
+                await runtime.controller.call_agent_once(finish)
+            assert not repository.joinpath("result.txt").exists()
+            assert worktree.worktree_path.joinpath("verification-report.txt").exists()
+            assert not tuple(
+                (tmp_path / "runtime" / run_id / "checkpoints").glob("*/manifest.json")
+            )
+            return
         assert await runtime.controller.call_agent_once(finish) == "done"
 
         assert worktree.worktree_path.joinpath("result.txt").read_text(encoding="utf-8") == (
@@ -421,7 +529,7 @@ async def test_full_profile_rejects_promotion_after_source_change(
         assert (
             worktree.worktree_path.joinpath("result.txt").read_text(encoding="utf-8") == "agent\n"
         )
-        assert runtime.controller.state is RunState.PROMOTION_REJECTED
+        assert runtime.controller.state is RunState.SUSPENDED
         assert runtime.requires_manual_review is True
     finally:
         runtime.close()
@@ -470,7 +578,7 @@ async def test_full_profile_composes_real_checkpoint_recovery(tmp_path: Path) ->
                 fail_after_write,
             )
             assert runtime.workspace_state is not None
-            assert len(runtime.workspace_state.checkpoints) == (1 if call_id == "call-1" else 0)
+            assert len(runtime.workspace_state.checkpoints) == (1 if call_id == "call-1" else 2)
 
         assert workspace.joinpath("tracked.txt").read_text(encoding="utf-8") == "baseline\n"
         assert outcome.result.structured_content is not None

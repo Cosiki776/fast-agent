@@ -10,6 +10,10 @@ if TYPE_CHECKING:
 
 
 class RunEventKind(StrEnum):
+    SUSPENDED = "run.suspended"
+    RESUMED = "run.resumed"
+    ABANDONED = "run.abandoned"
+    FORCE_APPLY_REQUESTED = "run.force_apply_requested"
     STARTED = "run.started"
     RECOVERY_STARTED = "run.recovery_started"
     RECOVERED = "run.recovered"
@@ -24,6 +28,9 @@ class RunEventKind(StrEnum):
 
 
 class RunState(StrEnum):
+    SUSPENDED = "suspended"
+    ABANDONED = "abandoned"
+    APPLYING = "applying"
     ACTIVE = "active"
     RECOVERING = "recovering"
     VERIFYING = "verifying"
@@ -122,8 +129,36 @@ class RunFailed(RunEventBase):
     reason: str
 
 
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RunSuspended(RunEventBase):
+    kind: ClassVar[RunEventKind] = RunEventKind.SUSPENDED
+    reason: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RunResumed(RunEventBase):
+    kind: ClassVar[RunEventKind] = RunEventKind.RESUMED
+    reason: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RunAbandoned(RunEventBase):
+    kind: ClassVar[RunEventKind] = RunEventKind.ABANDONED
+    reason: str
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class RunForceApplyRequested(RunEventBase):
+    kind: ClassVar[RunEventKind] = RunEventKind.FORCE_APPLY_REQUESTED
+    reason: str
+
+
 type RunEvent = (
     RunStarted
+    | RunSuspended
+    | RunResumed
+    | RunAbandoned
+    | RunForceApplyRequested
     | RunRecoveryStarted
     | RunRecovered
     | RunVerificationStarted
@@ -152,7 +187,34 @@ def replay_run(events: list[RunEvent]) -> RunProjection:
     for event in events[1:]:
         if event.run_id != run_id:
             raise ValueError("Run event stream contains mixed run IDs")
-        if state in {RunState.FAILED, RunState.PROMOTED, RunState.PROMOTION_REJECTED}:
+        if isinstance(event, RunAbandoned):
+            if state in {RunState.PROMOTED, RunState.ABANDONED}:
+                raise ValueError("Completed runs cannot be abandoned")
+            state = RunState.ABANDONED
+            continue
+        if isinstance(event, (RunResumed, RunForceApplyRequested)):
+            if state not in {
+                RunState.SUSPENDED,
+                RunState.PROMOTION_REJECTED,
+                RunState.VERIFICATION_BLOCKED,
+                RunState.VERIFICATION_FAILED,
+                RunState.FAILED,
+                RunState.ACTIVE,
+            }:
+                raise ValueError("Run cannot be continued from this state")
+            state = RunState.ACTIVE if isinstance(event, RunResumed) else RunState.APPLYING
+            continue
+        if isinstance(event, RunSuspended):
+            if state in {RunState.PROMOTED, RunState.ABANDONED}:
+                raise ValueError("Completed runs cannot be suspended")
+            state = RunState.SUSPENDED
+            continue
+        if state in {
+            RunState.FAILED,
+            RunState.PROMOTED,
+            RunState.PROMOTION_REJECTED,
+            RunState.ABANDONED,
+        }:
             raise ValueError(f"A {state.value} run cannot accept more events")
         if isinstance(event, RunRecoveryStarted):
             if state is not RunState.ACTIVE:
@@ -187,7 +249,7 @@ def replay_run(events: list[RunEvent]) -> RunProjection:
                 raise ValueError("run.agent_completed requires an active run")
             state = RunState.AGENT_COMPLETED
         elif isinstance(event, PromotionApplied):
-            if state not in {RunState.VERIFIED, RunState.AGENT_COMPLETED}:
+            if state not in {RunState.VERIFIED, RunState.AGENT_COMPLETED, RunState.APPLYING}:
                 raise ValueError("promotion.applied requires a completed run")
             state = RunState.PROMOTED
         elif isinstance(event, PromotionRejected):

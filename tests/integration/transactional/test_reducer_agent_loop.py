@@ -17,9 +17,9 @@ from fast_agent.llm.internal.passthrough import PassthroughLLM
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.transactional.context.reducers import CodingToolResultReducer, ReducerLimits
 from fast_agent.transactional.coordinator import TransactionCoordinator
-from fast_agent.transactional.events import ToolResultStored
+from fast_agent.transactional.events import ToolResultReceived
 from fast_agent.transactional.models import RunId, TransactionId
-from fast_agent.transactional.storage.artifact_store import ArtifactId, FileArtifactStore
+from fast_agent.transactional.storage.artifact_store import FileArtifactStore
 from fast_agent.transactional.storage.event_store import SQLiteEventStore
 from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.ui.display_suppression import suppress_interactive_display
@@ -188,11 +188,17 @@ async def test_bounded_shell_result_enters_next_llm_request(tmp_path: Path) -> N
         stored = next(
             item.event
             for item in event_store.events_for_transaction(TRANSACTION_ID)
-            if isinstance(item.event, ToolResultStored)
+            if isinstance(item.event, ToolResultReceived)
         )
-        assert f"output_artifact: {stored.artifact_id}" in visible_content.text
-        raw_artifact = artifact_store.read(ArtifactId(stored.artifact_id))
-        assert raw_marker.encode() in raw_artifact
+        assert f"tool_call_id: {stored.tool_call_id}" in visible_content.text
+        assert not list((artifact_store.root / "objects").rglob("*"))
+        from fast_agent.mcp.prompt_serialization import load_json, save_json
+
+        history_path = tmp_path / "history.json"
+        save_json([tool_result_message], str(history_path))
+        saved = load_json(str(history_path))
+        assert saved[0].tool_results is not None
+        assert saved[0].tool_results[stored.tool_call_id] == visible_result
     finally:
         await execution_agent._aggregator.close()
         event_store.close()

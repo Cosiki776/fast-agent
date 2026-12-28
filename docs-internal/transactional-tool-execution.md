@@ -6,6 +6,58 @@
 
 ## Context
 
+### Session workspace and explicit continuation
+
+`transactional.checkpoint_enabled` defaults to `true`. Setting it to `false`
+skips tool and completion-verification checkpoints. Repeated workspace-write
+failures still produce a recovery handoff asking the model to inspect partial
+changes and choose a different approach. Each handoff consumes the configured
+`max_recovery_attempts` budget; exhaustion stops the Run. With checkpoints enabled,
+the same budget governs rollback followed by replanning. Read-only and admission
+errors retain their existing handling. Initial Snapshots, Worktrees, event storage,
+and delivery checks are independent of this switch. Without a verification
+checkpoint, a verification command that changes managed files cannot have those
+changes automatically restored; successful verification with such changes is
+rejected for delivery.
+
+Full transactional sessions create a candidate Worktree on first admitted non-read
+operation and reuse that directory across Runs. Each ordinary new user request
+abandons any unfinished candidate, captures the current source Snapshot, and resets
+the existing Worktree (including generated and ignored files) to that baseline.
+The model receives a notice to read the new file state. Read-only sessions still
+avoid creating a Worktree.
+
+- `/tx-resume [instruction]` continues the retained candidate and conversation with
+  the same baseline and Run ID. It resets execution budgets and repeated-failure
+  tracking while preserving the event history.
+- `/tx-force-apply` explicitly authorizes replacing managed source files with the
+  retained candidate, including discarding concurrent source changes. A fresh
+  source snapshot supports restoration if applying the candidate fails. This is a
+  manual delivery override and does not invoke the model or rerun verification.
+- `/tx-verify <command>` retains its existing verification retry behavior.
+- `/tx-checkpoints` lists retained pre-tool checkpoints (ID, UTC time, tool name).
+- `/tx-diff <id>` previews current Worktree -> checkpoint changes, without restoring.
+  Text output is limited to 64 KiB; large/binary files get summaries. The saved Git
+  index is restored too, but staged-only differences are not expanded in this preview.
+- `/tx-rewind <id>` restores managed candidate files and the saved index via CAS,
+  then remains `SUSPENDED`. Use `/tx-resume` to continue. Existing model history is
+  retained with a notice to re-read files. Already promoted or abandoned tasks
+  cannot be rewound; this does not undo delivery to the user's workspace.
+
+The current Run retains ten recent tool checkpoints, plus checkpoints pinned by
+automatic recovery. Verification checkpoints are temporary. A new ordinary task
+or session close releases the old history, even when the Worktree itself is kept.
+These commands require an idle session, and diff/rewind require stopped tools.
+When checkpoints are disabled, the commands report that instead of creating one.
+Manual rewind requests and successful restores use existing `RunSuspended` events
+with checkpoint ID and restored version in the reason; no new state is introduced.
+
+Promotion conflicts suspend the Run. Resume, abandonment, and force-apply requests
+are persisted as Run events. Failed or suspended candidates are retained on session
+shutdown. Active processes and unconfirmed tool termination block workspace reset
+and delivery. Session history resume across process restarts does not reconstruct
+these transactional resources.
+
 fast-agent already has a complete tool loop. `ToolRunner.generate_tool_call_response()`
 invokes `before_tool_call` once, passes the complete assistant message to
 `McpAgent.run_tools()`, and invokes `after_tool_call` with the aggregated tool-result
@@ -91,15 +143,21 @@ persist intent
   -> validate and authorize
   -> create a workspace checkpoint
   -> execute once
-  -> persist the complete raw result as an artifact
+  -> record ToolResultReceived (call ID and error flag, no result body)
   -> record committed or failed
   -> return a tool result to the model
 ```
 
-The event store is the source of transaction facts. The artifact store owns complete
-raw tool output. Existing session history remains the source for conversation
-resume; neither store replaces session history, trajectory data, UI traces, or
-provider history.
+The event store is the source of transaction facts. Tool result bodies are saved
+only by the existing session history, under `tool_results[tool_call_id]` for the
+relevant session and agent. That history may contain reduced output or a recovery
+handoff; it is not an archive of the result before those transformations. A
+received event does not promise that history has already been persisted. Disabled
+persistence, interruption before saving, compaction, and session cleanup may make
+a historical result unavailable. Artifact storage remains for verification output
+and promotion patches. Calls emit `ToolResultReceived`; legacy result-storage
+events are no longer supported. Output-byte budgets still count received tool
+results even though those bytes are no longer written to a separate artifact.
 
 The project uses "transactional" to mean ordered, observable, and recoverable local
 workspace operations. It does not claim database ACID guarantees for arbitrary tool
@@ -111,7 +169,7 @@ When transactional mode is enabled for a supported local tool:
 
 - each call retains its model-provided correlation ID and receives a transaction ID;
 - intent is durably recorded before the tool side effect begins;
-- the complete raw result is stored before the transaction is committed;
+- result receipt is recorded before the transaction is committed;
 - workspace writes execute serially;
 - policy denial and execution failure produce an explicit tool result;
 - recovery and final success are decided by runtime state and deterministic

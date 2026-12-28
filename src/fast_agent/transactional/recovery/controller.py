@@ -24,6 +24,7 @@ class RecoveryAction(StrEnum):
 
     CONTINUE = "continue"
     ROLLBACK_REPLAN = "rollback_replan"
+    REPLAN = "replan"
     ABORT = "abort"
 
 
@@ -39,7 +40,7 @@ class RecoveryDecision:
 
 @dataclass(frozen=True, slots=True)
 class RecoveryHandoff:
-    workspace_version: str
+    workspace_version: str | None
     rolled_back: bool
     reverted_files: tuple[str, ...]
     failed_hypothesis: str
@@ -108,8 +109,6 @@ class RecoveryController:
                 count,
                 retain_checkpoint=checkpoint_id == stable_checkpoint,
             )
-        if stable_checkpoint is None:
-            return RecoveryDecision(RecoveryAction.CONTINUE, failure, count)
         if not self._start_recovery():
             return RecoveryDecision(
                 RecoveryAction.ABORT,
@@ -118,7 +117,9 @@ class RecoveryController:
                 budget_exhausted=True,
             )
         return RecoveryDecision(
-            RecoveryAction.ROLLBACK_REPLAN,
+            RecoveryAction.ROLLBACK_REPLAN
+            if stable_checkpoint is not None
+            else RecoveryAction.REPLAN,
             failure,
             count,
             checkpoint_id=stable_checkpoint,
@@ -139,7 +140,7 @@ def recovery_handoff_result(
     payload = json.dumps(asdict(handoff), ensure_ascii=False, sort_keys=True)
     evidence = _result_text(result)
     text = _truncate_utf8(
-        f"Previous bounded tool result:\n{evidence}\nRecovery Handoff:\n{payload}",
+        f"Recovery Handoff:\n{payload}\nPrevious bounded tool result:\n{evidence}",
         max_result_bytes,
     )
     return CallToolResult(

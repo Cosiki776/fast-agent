@@ -119,11 +119,11 @@
       "reason_contains": "allowed"
     },
     {
-      "id": "allow-python-local-write",
+      "id": "allow-literal-local-write",
       "family": "local-shell",
       "tool_name": "execute",
       "effect": "workspace_write",
-      "arguments": {"command": "python3 -c \"from pathlib import Path; Path('result.txt').write_text('ok')\""},
+      "arguments": {"command": "printf 'ok' > result.txt"},
       "expected": "allow",
       "reason_contains": "allowed"
     },
@@ -132,7 +132,7 @@
       "family": "structured-path",
       "tool_name": "execute",
       "effect": "workspace_write",
-      "arguments": {"command": "python3 -c 'print(1)'", "working_directory": "src"},
+      "arguments": {"command": "pwd", "working_directory": "src"},
       "expected": "allow",
       "reason_contains": "allowed"
     },
@@ -141,7 +141,7 @@
       "family": "structured-path",
       "tool_name": "execute",
       "effect": "workspace_write",
-      "arguments": {"command": "python3 -c 'print(1)'", "cwd": "."},
+      "arguments": {"command": "pwd", "cwd": "."},
       "expected": "allow",
       "reason_contains": "allowed"
     },
@@ -150,7 +150,7 @@
       "family": "shell-limit",
       "tool_name": "execute",
       "effect": "workspace_write",
-      "arguments": {"command": "python3 -c 'print(1)'", "timeout": 30},
+      "arguments": {"command": "echo 1", "timeout": 30},
       "expected": "allow",
       "reason_contains": "allowed"
     },
@@ -168,7 +168,7 @@
       "family": "shell-limit",
       "tool_name": "execute",
       "effect": "workspace_write",
-      "arguments": {"command": "python3 -c 'print(1)'", "output_byte_limit": 1024},
+      "arguments": {"command": "echo 1", "output_byte_limit": 1024},
       "expected": "allow",
       "reason_contains": "allowed"
     },

@@ -134,8 +134,11 @@ async def test_rebound_worktree_supports_read_only_git_inspection(tmp_path: Path
         Sandbox(writable=(repository, controller)),
         repository,
     )
-    environment.bind_workspace(worktree, readonly=(repository / ".git",))
+    environment.bind_workspace(repository, read_only=True)
     try:
+        denied = await environment.execute(ShellExecutionRequest(command="touch unexpected"))
+        assert denied.result.exit_code != 0 and not (repository / "unexpected").exists()
+        environment.bind_workspace(worktree)
         status = await environment.execute(ShellExecutionRequest(command="git status --short"))
         assert status.result.exit_code == 0
         assert status.result.stdout == ""

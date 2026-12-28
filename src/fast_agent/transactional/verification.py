@@ -96,6 +96,7 @@ class CompletionVerifier:
                     command=spec.command,
                     cwd=str(workspace),
                     timeout=spec.timeout_seconds,
+                    is_verification=True,
                 )
             )
         result = execution.result

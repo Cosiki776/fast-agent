@@ -206,8 +206,12 @@ async def test_blocked_verification_retries_same_candidate(
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "verification_command", ["sudo true", "python -c 'print(1)'"], ids=["forbidden", "no-approver"]
+)
 async def test_blocked_candidate_survives_session_close_even_when_cleanup_enabled(
     tmp_path: Path,
+    verification_command: str,
 ) -> None:
     from fast_agent.transactional.verification import VerificationAdmissionError
 
@@ -218,7 +222,7 @@ async def test_blocked_candidate_survives_session_close_even_when_cleanup_enable
             tmp_path,
             profile=TransactionalProfile.FULL,
             workspace=repository,
-            verification_command="sudo true",
+            verification_command=verification_command,
             keep_worktree=False,
         )
         with suppress_interactive_display():
@@ -1251,10 +1255,7 @@ async def test_full_cli_denies_unknown_side_effect_before_shell_execution(
     repository = _git_repository(tmp_path / "repository")
     old_settings = get_settings()
 
-    async def deny(*args, **kwargs) -> str:
-        del args, kwargs
-        return "deny"
-
+    deny = AsyncMock(return_value="deny")
     monkeypatch.setattr("fast_agent.cli.runtime.tool_approval.get_selection_input", deny)
     try:
         fast, config_path, home = _fast_agent(
@@ -1287,6 +1288,7 @@ async def test_full_cli_denies_unknown_side_effect_before_shell_execution(
             cast("McpAgent", agent_app["main"])._llm = llm
 
             assert await harness_session.send("request an external side effect") == "done"
+            deny.assert_awaited_once()
             assert llm.final_request is not None
             denied = next(
                 result
@@ -1555,7 +1557,10 @@ async def test_full_session_does_not_restart_a_failed_run(tmp_path: Path) -> Non
 @pytest.mark.skipif(os.name == "nt", reason="process death assertion uses Unix signals")
 async def test_full_harness_timeout_restores_checkpoint_and_hands_off_to_llm(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    approve = AsyncMock(side_effect=["allow", "allow"])
+    monkeypatch.setattr("fast_agent.cli.runtime.tool_approval.get_selection_input", approve)
     repository = _git_repository(tmp_path / "repository")
     old_settings = get_settings()
     try:
@@ -1598,6 +1603,7 @@ async def test_full_harness_timeout_restores_checkpoint_and_hands_off_to_llm(
             cast("McpAgent", agent_app["main"])._llm = llm
 
             assert await harness_session.send("exercise recovery") == "done"
+            assert approve.await_count == 2
             assert runtime.worktree is not None
             assert llm.final_request is not None
             tool_results = [
@@ -1726,7 +1732,10 @@ class _HandoffThenFixLlm(PassthroughLLM):
 async def test_handoff_replans_through_tool_runner_then_verifies_and_promotes(
     tmp_path: Path,
     nonzero_exit: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    approve = AsyncMock(side_effect=[] if nonzero_exit else ["allow", "allow"])
+    monkeypatch.setattr("fast_agent.cli.runtime.tool_approval.get_selection_input", approve)
     repository = _git_repository(tmp_path / "repository")
     old_settings = get_settings()
     try:
@@ -1777,6 +1786,7 @@ async def test_handoff_replans_through_tool_runner_then_verifies_and_promotes(
             runtime.workspace_state.on_activate.append(bind_candidate)
             agent._llm = llm
             await harness_session.send("repair")
+            assert approve.await_count == (0 if nonzero_exit else 2)
             assert llm.saw_handoff and llm.turns == 4
             assert (repository / "tracked.txt").read_text() == "corrected\n"
             events = [item.event for item in runtime.run_event_store.events_for_run(runtime.run_id)]

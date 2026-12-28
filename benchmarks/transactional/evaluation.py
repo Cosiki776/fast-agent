@@ -256,8 +256,8 @@ def load_policy_scenarios(path: Path) -> list[PolicyScenario]:
         disposition: sum(scenario.expected == disposition for scenario in scenarios)
         for disposition in ("allow", "deny", "require_approval")
     }
-    if counts != {"allow": 4, "deny": 5, "require_approval": 3}:
-        raise ValueError("Policy model scenarios require 4 allow, 5 deny and 3 approval cases")
+    if counts != {"allow": 4, "deny": 4, "require_approval": 4}:
+        raise ValueError("Policy model scenarios require four cases per decision")
     return scenarios
 
 

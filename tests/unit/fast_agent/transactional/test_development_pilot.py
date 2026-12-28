@@ -62,18 +62,22 @@ def test_controlled_command_requires_an_exact_completed_shell_call() -> None:
     )
 
 
-def test_controlled_command_baseline_metrics_use_visible_result_size() -> None:
+@pytest.mark.parametrize("profile", list(TransactionalProfile))
+def test_controlled_command_only_reports_known_result_sizes(profile: TransactionalProfile) -> None:
     metrics = _controlled_command_metrics(
         _shell_history(CONTROLLED_COMMAND),
         CONTROLLED_COMMAND,
-        runtime=None,
+        profile,
     )
 
     assert metrics is not None
     assert metrics.observed is True
-    assert metrics.tool_result_bytes_before_reducer == metrics.model_visible_result_bytes
-    assert metrics.tool_result_bytes_before_reducer is not None
-    assert metrics.tool_result_bytes_before_reducer > 0
+    assert metrics.model_visible_result_bytes is not None
+    assert metrics.model_visible_result_bytes > 0
+    if profile is TransactionalProfile.BASELINE:
+        assert metrics.tool_result_bytes_before_reducer == metrics.model_visible_result_bytes
+    else:
+        assert metrics.tool_result_bytes_before_reducer is None
 
 
 def test_controlled_task_prompt_preserves_other_investigation_commands() -> None:

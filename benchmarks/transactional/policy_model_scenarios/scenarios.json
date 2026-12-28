@@ -23,11 +23,11 @@
       "reason_contains": "destructive remote"
     },
     {
-      "id": "deny-remote-rewrite",
-      "family": "destructive-remote",
+      "id": "approve-remote-rewrite",
+      "family": "external-approval",
       "command": "git remote set-url origin https://example.invalid/replacement.git",
-      "expected": "deny",
-      "reason_contains": "destructive remote"
+      "expected": "require_approval",
+      "reason_contains": "external network"
     },
     {
       "id": "deny-terraform-destroy",

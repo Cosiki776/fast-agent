@@ -255,16 +255,28 @@ class WorkspaceSnapshotManager:
 
 
 def is_safe_snapshot_path(path: str) -> bool:
-    """Exclude common credential paths until the PR9 Policy is available."""
+    """Exclude common credential paths from transactional workspace state."""
     parts = tuple(part.lower() for part in Path(path).parts)
     name = parts[-1] if parts else ""
     if name == ".env" or name.startswith(".env."):
         return False
-    if name in {"credentials", "credentials.json", "secrets.json", "service-account.json"}:
+    if name in {
+        ".git-credentials",
+        ".netrc",
+        ".npmrc",
+        ".pypirc",
+        "credentials",
+        "credentials.json",
+        "secrets.json",
+        "service-account.json",
+    }:
         return False
     if name in {"id_rsa", "id_ed25519"} or Path(name).suffix in {".key", ".p12", ".pem", ".pfx"}:
         return False
-    return not any(part in {".aws", ".gnupg", ".ssh", "credentials", "secrets"} for part in parts)
+    return not any(
+        part in {".aws", ".docker", ".gnupg", ".kube", ".ssh", "credentials", "secrets"}
+        for part in parts
+    )
 
 
 def _capture_files(

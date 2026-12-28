@@ -3,10 +3,14 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
+from uuid import uuid4
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from fast_agent.tools.execution_environment import ShellExecutionRequest
+from fast_agent.transactional.execution import ToolExecutionRequest
+from fast_agent.transactional.governance import GovernanceDisposition, ToolGovernanceGate
+from fast_agent.transactional.models import RunId, ToolCallId, ToolEffect, new_run_id
 from fast_agent.transactional.storage.artifact_store import ArtifactId, ArtifactKind
 
 if TYPE_CHECKING:
@@ -43,6 +47,10 @@ class CompletionVerificationError(RuntimeError):
         super().__init__(result.evidence)
 
 
+class VerificationAdmissionError(RuntimeError):
+    """Verification was refused before execution; code repair cannot resolve admission."""
+
+
 class CompletionVerifier:
     """Run one configured completion command in the isolated Run workspace."""
 
@@ -50,11 +58,35 @@ class CompletionVerifier:
         self,
         environment: ShellEnvironment,
         artifact_store: FileArtifactStore,
+        *,
+        governance_gate: ToolGovernanceGate | None = None,
+        run_id: RunId | None = None,
     ) -> None:
         self._environment = environment
         self._artifact_store = artifact_store
+        self._governance_gate = governance_gate
+        self._run_id = run_id or new_run_id()
 
     async def verify(self, spec: VerificationSpec, workspace: Path) -> VerificationResult:
+        if self._governance_gate is not None:
+            decision = await self._governance_gate.evaluate(
+                ToolExecutionRequest(
+                    run_id=self._run_id,
+                    tool_call_id=ToolCallId(f"verification-{uuid4().hex}"),
+                    tool_name="execute",
+                    arguments={
+                        "command": spec.command,
+                        "cwd": str(workspace),
+                        "timeout": spec.timeout_seconds,
+                    },
+                ),
+                ToolEffect.WORKSPACE_WRITE,
+            )
+            if decision.disposition is not GovernanceDisposition.ALLOW:
+                raise VerificationAdmissionError(
+                    f"Completion verification refused by policy: {decision.reason}. "
+                    "Review the verification configuration; no result will be promoted."
+                )
         execution = await self._environment.execute(
             ShellExecutionRequest(
                 command=spec.command,

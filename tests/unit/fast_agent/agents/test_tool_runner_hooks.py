@@ -16,6 +16,7 @@ from fast_agent.mcp.helpers.content_helpers import get_text
 from fast_agent.mcp.prompt import Prompt
 from fast_agent.mcp.prompt_message_extended import PromptMessageExtended
 from fast_agent.mcp.tool_execution_handler import NoOpToolExecutionHandler
+from fast_agent.transactional.execution import ToolExecutionAbortedError
 from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.ui.console_display import ConsoleDisplay
 
@@ -158,6 +159,21 @@ class MediaStagingLlm(PassthroughLLM):
 class MediaStagingToolAgent(ToolAgent):
     def _consume_pending_media_attachments(self) -> list[ContentBlock]:
         return [ImageContent(type="image", data="abcd", mime_type="image/png")]
+
+
+@pytest.mark.asyncio
+async def test_abort_propagates_without_another_llm_turn(monkeypatch: pytest.MonkeyPatch):
+    llm = TwoStepToolUseLlm()
+    agent = HookedToolAgent(AgentConfig("aborting"), [tool_one, tool_two])
+    agent._llm = llm
+
+    async def abort_tools(*args, **kwargs):
+        raise ToolExecutionAbortedError("recovery budget exhausted")
+
+    monkeypatch.setattr(agent, "run_tools", abort_tools)
+    with pytest.raises(ToolExecutionAbortedError, match="recovery budget exhausted"):
+        await agent.generate("hi")
+    assert len(llm.calls) == 1
 
 
 @pytest.mark.unit

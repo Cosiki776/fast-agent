@@ -59,7 +59,10 @@ class TransactionalRuntime:
     @property
     def requires_manual_review(self) -> bool:
         """Whether this Run's Worktree must be retained for manual review."""
-        return self.controller is not None and self.controller.state is RunState.PROMOTION_REJECTED
+        return self.controller is not None and self.controller.state in {
+            RunState.PROMOTION_REJECTED,
+            RunState.VERIFICATION_BLOCKED,
+        }
 
     def close(self) -> None:
         if self._closed:
@@ -158,6 +161,7 @@ class TransactionalRuntimeAssembler:
             ),
             current_workspace_version=lambda: str(checkpoint_manager.current_version()),
             permission_handler=permission_handler,
+            run_budget=budget,
         )
         checkpoints: dict[str, CheckpointMetadata] = {}
 
@@ -200,6 +204,8 @@ class TransactionalRuntimeAssembler:
                     working_directory=worktree.worktree_path,
                 ),
                 artifact_store,
+                governance_gate=governance_gate,
+                run_id=run_id,
             )
             if snapshot_manager is None or snapshot is None:
                 event_store.close()
@@ -228,6 +234,9 @@ class TransactionalRuntimeAssembler:
                 else lambda: str(checkpoint_manager.current_version())
             ),
             promote=promote,
+            initial_workspace_version=str(snapshot.workspace_version)
+            if snapshot is not None
+            else None,
             create_verification_checkpoint=save_checkpoint,
             restore_verification_checkpoint=restore_checkpoint,
         )

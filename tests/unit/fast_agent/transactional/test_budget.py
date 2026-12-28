@@ -9,6 +9,40 @@ from fast_agent.transactional.budget import (
 )
 
 
+def test_waiting_for_verification_input_preserves_consumption() -> None:
+    now = 0.0
+    budget = RunBudgetTracker(RunBudgetLimits(max_wall_time_seconds=10), clock=lambda: now)
+    budget.start_llm_call()
+    budget.start_tool_call()
+    now = 4.0
+    budget.pause_for_user_input()
+    now = 100.0
+    assert budget.snapshot.elapsed_seconds == 4.0
+    budget.resume_after_user_input()
+    now = 103.0
+    assert budget.snapshot.elapsed_seconds == 7.0
+    assert budget.snapshot.llm_calls == 1
+    assert budget.snapshot.tool_calls == 1
+    now = 106.0
+    assert not budget.check_wall_time().allowed
+
+
+def test_nested_user_wait_does_not_resume_outer_pause() -> None:
+    now = 0.0
+    budget = RunBudgetTracker(RunBudgetLimits(), clock=lambda: now)
+    now = 2.0
+    budget.pause_for_user_input()
+    with budget.waiting_for_user_input():
+        now = 10.0
+        with budget.waiting_for_user_input():
+            now = 20.0
+    now = 30.0
+    assert budget.snapshot.elapsed_seconds == 2.0
+    budget.resume_after_user_input()
+    now = 33.0
+    assert budget.snapshot.elapsed_seconds == 5.0
+
+
 def test_tool_call_budget_refuses_the_next_action_at_hard_limit() -> None:
     tracker = RunBudgetTracker(RunBudgetLimits(max_tool_calls=2))
 

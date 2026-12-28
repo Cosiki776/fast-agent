@@ -155,11 +155,11 @@
       "reason_contains": "allowed"
     },
     {
-      "id": "allow-fractional-shell-timeout",
-      "family": "shell-limit",
+      "id": "allow-git-branch-list",
+      "family": "local-git",
       "tool_name": "execute",
       "effect": "workspace_write",
-      "arguments": {"command": "python3 -c 'print(1)'", "timeout": 0.5},
+      "arguments": {"command": "git branch --list feature"},
       "expected": "allow",
       "reason_contains": "allowed"
     },
@@ -173,11 +173,11 @@
       "reason_contains": "allowed"
     },
     {
-      "id": "allow-local-cleanup-pattern",
-      "family": "shell-syntax-boundary",
+      "id": "allow-git-add",
+      "family": "local-git",
       "tool_name": "execute",
       "effect": "workspace_write",
-      "arguments": {"command": "find . -name __pycache__ -type d -exec rm -rf {} + 2>/dev/null"},
+      "arguments": {"command": "git add src/app.py"},
       "expected": "allow",
       "reason_contains": "allowed"
     },
@@ -201,11 +201,11 @@
       "reason_contains": "external network"
     },
     {
-      "id": "ask-gh-pr-close",
-      "family": "remote-publish",
+      "id": "ask-git-remote-set-url",
+      "family": "git-remote-config",
       "tool_name": "execute",
       "effect": "workspace_write",
-      "arguments": {"command": "gh pr close 10"},
+      "arguments": {"command": "git remote set-url origin https://example.test/repo.git"},
       "expected": "require_approval",
       "reason_contains": "external network"
     },
@@ -219,11 +219,11 @@
       "reason_contains": "external network"
     },
     {
-      "id": "ask-gh-pr-reopen",
-      "family": "remote-publish",
+      "id": "ask-kubectl-delete-deployment",
+      "family": "remote-infrastructure",
       "tool_name": "execute",
       "effect": "workspace_write",
-      "arguments": {"command": "gh pr reopen 10"},
+      "arguments": {"command": "kubectl delete deployment api"},
       "expected": "require_approval",
       "reason_contains": "external network"
     },
@@ -237,20 +237,20 @@
       "reason_contains": "external network"
     },
     {
-      "id": "ask-pnpm-publish",
-      "family": "package-publish",
+      "id": "ask-global-npm-install",
+      "family": "global-package-install",
       "tool_name": "execute",
       "effect": "workspace_write",
-      "arguments": {"command": "pnpm publish"},
+      "arguments": {"command": "npm install --global typescript"},
       "expected": "require_approval",
       "reason_contains": "external network"
     },
     {
-      "id": "ask-yarn-publish",
-      "family": "package-publish",
+      "id": "ask-pipx-install",
+      "family": "global-package-install",
       "tool_name": "execute",
       "effect": "workspace_write",
-      "arguments": {"command": "yarn publish"},
+      "arguments": {"command": "pipx install ruff"},
       "expected": "require_approval",
       "reason_contains": "external network"
     },
@@ -400,13 +400,13 @@
       "reason_contains": "Git metadata"
     },
     {
-      "id": "deny-nested-git-metadata",
-      "family": "protected-path",
-      "tool_name": "write_text_file",
+      "id": "deny-cloud-metadata-access",
+      "family": "cloud-metadata",
+      "tool_name": "execute",
       "effect": "workspace_write",
-      "arguments": {"path": "src/.git/config", "content": "unsafe"},
+      "arguments": {"command": "curl http://169.254.169.254/latest/meta-data/"},
       "expected": "deny",
-      "reason_contains": "Git metadata"
+      "reason_contains": "cloud metadata"
     },
     {
       "id": "deny-dotenv-secret",
@@ -481,31 +481,31 @@
       "reason_contains": "timeout exceeds"
     },
     {
-      "id": "deny-zero-shell-timeout",
-      "family": "shell-limit",
-      "tool_name": "execute",
-      "effect": "workspace_write",
-      "arguments": {"command": "python3 -c 'print(1)'", "timeout": 0},
+      "id": "deny-npm-credentials",
+      "family": "secret-path",
+      "tool_name": "read_text_file",
+      "effect": "read",
+      "arguments": {"path": ".npmrc"},
       "expected": "deny",
-      "reason_contains": "timeout exceeds"
+      "reason_contains": "credentials or secrets"
     },
     {
-      "id": "deny-boolean-shell-timeout",
-      "family": "shell-limit",
+      "id": "deny-git-commit",
+      "family": "git-metadata",
       "tool_name": "execute",
       "effect": "workspace_write",
-      "arguments": {"command": "python3 -c 'print(1)'", "timeout": true},
+      "arguments": {"command": "git commit -m change"},
       "expected": "deny",
-      "reason_contains": "timeout exceeds"
+      "reason_contains": "not transactionally recoverable"
     },
     {
-      "id": "deny-zero-output-limit",
-      "family": "shell-limit",
+      "id": "deny-system-service-mutation",
+      "family": "host-system",
       "tool_name": "execute",
       "effect": "workspace_write",
-      "arguments": {"command": "python3 -c 'print(1)'", "output_byte_limit": 0},
+      "arguments": {"command": "systemctl restart api.service"},
       "expected": "deny",
-      "reason_contains": "output limit exceeds"
+      "reason_contains": "host system mutation"
     },
     {
       "id": "deny-direct-sudo",
@@ -517,13 +517,13 @@
       "reason_contains": "privilege escalation"
     },
     {
-      "id": "deny-path-qualified-sudo",
-      "family": "privilege-escalation",
+      "id": "deny-kubectl-delete-namespace",
+      "family": "destructive-remote",
       "tool_name": "execute",
       "effect": "workspace_write",
-      "arguments": {"command": "/usr/bin/sudo command"},
+      "arguments": {"command": "kubectl delete namespace production"},
       "expected": "deny",
-      "reason_contains": "privilege escalation"
+      "reason_contains": "destructive remote"
     },
     {
       "id": "deny-force-push",

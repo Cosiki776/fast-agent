@@ -26,6 +26,7 @@ from fast_agent.transactional.events import (
 )
 from fast_agent.transactional.execution import (
     ToolCallNext,
+    ToolExecutionAbortedError,
     ToolExecutionOutcome,
     ToolExecutionRequest,
     ToolExecutionUncertainError,
@@ -309,14 +310,25 @@ class TransactionCoordinator:
                 reduced_result = bounded_fallback_result(result, artifact.artifact_id)
 
         if is_error:
-            recovered_result = self._recover_failed_result(
-                request=request,
-                transaction_id=transaction_id,
-                effect=effect,
-                checkpoint_id=checkpoint_id,
-                result=reduced_result,
-                failure_result=result,
-            )
+            try:
+                recovered_result = self._recover_failed_result(
+                    request=request,
+                    transaction_id=transaction_id,
+                    effect=effect,
+                    checkpoint_id=checkpoint_id,
+                    result=reduced_result,
+                    failure_result=result,
+                )
+            except ToolExecutionAbortedError as exc:
+                self._event_store.append(
+                    ToolFailed(
+                        run_id=request.run_id,
+                        transaction_id=transaction_id,
+                        tool_call_id=request.tool_call_id,
+                        reason=str(exc),
+                    )
+                )
+                raise
             self._event_store.append(
                 ToolFailed(
                     run_id=request.run_id,
@@ -381,9 +393,13 @@ class TransactionCoordinator:
             )
             return recovery_handoff_result(result, handoff)
         if decision.action is RecoveryAction.ABORT:
-            if decision.budget_exhausted:
-                self._fail_run(request.run_id, "budget exhausted: recovery attempts")
-            return result
+            reason = (
+                "budget exhausted: recovery attempts"
+                if decision.budget_exhausted
+                else f"recovery aborted: {decision.failure.kind.value}: {decision.failure.summary}"
+            )
+            self._fail_run(request.run_id, reason)
+            raise ToolExecutionAbortedError(reason)
 
         restore = self._checkpoint_restorer
         restore_checkpoint = decision.checkpoint_id
@@ -409,7 +425,7 @@ class TransactionCoordinator:
             workspace_version = restore(restore_checkpoint)
         except Exception as exc:
             self._fail_run(request.run_id, f"workspace divergence: {exc}")
-            return _workspace_divergence_result(exc)
+            raise ToolExecutionAbortedError(f"workspace divergence: {exc}") from exc
         self._event_store.append(
             ToolRolledBack(
                 run_id=request.run_id,
@@ -536,19 +552,5 @@ def _budget_exhausted_result(
             )
         ],
         structured_content={"status": "budget_exhausted", "dimensions": exhausted},
-        is_error=True,
-    )
-
-
-def _workspace_divergence_result(error: Exception) -> CallToolResult:
-    return CallToolResult(
-        content=[
-            TextContent(type="text", text=f"Recovery stopped: workspace divergence ({error})")
-        ],
-        structured_content={
-            "status": "workspace_divergence",
-            "error_type": type(error).__name__,
-            "message": str(error),
-        },
         is_error=True,
     )

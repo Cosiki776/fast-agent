@@ -23,6 +23,120 @@ from fast_agent.transactional.settings import TransactionalProfile
 from fast_agent.types.llm_stop_reason import LlmStopReason
 from fast_agent.ui.display_suppression import suppress_interactive_display
 
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize("concurrent_change", [False, True])
+@pytest.mark.parametrize("repair_needed", [False, True])
+async def test_blocked_verification_retries_same_candidate(
+    tmp_path: Path, concurrent_change: bool, repair_needed: bool
+) -> None:
+    from fast_agent.transactional.checkpoint.promotion import PromotionRejectedError
+    from fast_agent.transactional.run_events import RunState
+    from fast_agent.transactional.verification import VerificationAdmissionError
+    from fast_agent.ui.prompt.parser import parse_special_input
+
+    repository = _git_repository(tmp_path / "repository")
+    old_settings = get_settings()
+    try:
+        fast, _, _ = _fast_agent(
+            tmp_path,
+            profile=TransactionalProfile.FULL,
+            workspace=repository,
+            verification_command="sudo true",
+            keep_worktree=False,
+        )
+        with suppress_interactive_display():
+            async with fast.harness() as harness:
+                session = await harness.session("blocked-verification", agent_name="main")
+                runtime = session.transactional_runtime
+                assert runtime is not None and runtime.controller is not None
+                assert runtime.workspace is not None
+                agent = cast("McpAgent", session.agent_app["main"])
+                agent._llm = _OneCommandThenDoneLlm("printf candidate > result.txt")
+                with pytest.raises(VerificationAdmissionError, match="/tx-verify"):
+                    await session.send("Create result.txt")
+                assert runtime.controller.state is RunState.VERIFICATION_BLOCKED
+                assert runtime.requires_manual_review
+                assert (runtime.workspace / "result.txt").read_text() == "candidate"
+                assert not (repository / "result.txt").exists()
+                usage = runtime.budget.snapshot
+                history = list(agent.message_history)
+                with pytest.raises(VerificationAdmissionError):
+                    await session.send("continue")
+                with pytest.raises(VerificationAdmissionError):
+                    await session.send("/tx-verify sudo true")
+                assert runtime.controller.state is RunState.VERIFICATION_BLOCKED
+                if concurrent_change:
+                    (repository / "user.txt").write_text("user change")
+                command = "/tx-verify test -f result.txt"
+                if repair_needed:
+                    command = "/tx-verify grep -qx repaired result.txt"
+                    agent._llm = _OneCommandThenDoneLlm("printf repaired > result.txt")
+                assert parse_special_input(command) == command
+                if concurrent_change:
+                    with pytest.raises(PromotionRejectedError):
+                        await session.send(command)
+                    assert (repository / "user.txt").read_text() == "user change"
+                    assert not (repository / "result.txt").exists()
+                else:
+                    result = await session.send(command)
+                    if not repair_needed:
+                        assert "Verification passed" in result
+                    assert (repository / "result.txt").read_text() == (
+                        "repaired" if repair_needed else "candidate"
+                    )
+                    assert runtime.controller.state is RunState.PROMOTED
+                assert session.transactional_runtime is runtime
+                assert runtime.budget.snapshot.llm_calls == usage.llm_calls + (
+                    2 if repair_needed else 0
+                )
+                assert runtime.budget.snapshot.tool_calls == usage.tool_calls + (
+                    1 if repair_needed else 0
+                )
+                if not repair_needed:
+                    assert agent.message_history == history
+    finally:
+        update_global_settings(old_settings)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_blocked_candidate_survives_session_close_even_when_cleanup_enabled(
+    tmp_path: Path,
+) -> None:
+    from fast_agent.transactional.verification import VerificationAdmissionError
+
+    repository = _git_repository(tmp_path / "repository")
+    old_settings = get_settings()
+    try:
+        fast, _, _ = _fast_agent(
+            tmp_path,
+            profile=TransactionalProfile.FULL,
+            workspace=repository,
+            verification_command="sudo true",
+            keep_worktree=False,
+        )
+        with suppress_interactive_display():
+            async with fast.harness() as harness:
+                session = await harness.session("retain-blocked", agent_name="main")
+                runtime = session.transactional_runtime
+                assert runtime is not None and runtime.workspace is not None
+                candidate = runtime.workspace
+                with pytest.raises(ValueError, match="verification-blocked"):
+                    await session.send("/tx-verify true")
+                agent = cast("McpAgent", session.agent_app["main"])
+                agent._llm = _OneCommandThenDoneLlm("printf retained > result.txt")
+                with pytest.raises(VerificationAdmissionError):
+                    await session.send("Create result.txt")
+                with pytest.raises(ValueError, match="Usage"):
+                    await session.send("/tx-verify")
+        assert (candidate / "result.txt").read_text() == "retained"
+        assert not (repository / "result.txt").exists()
+    finally:
+        update_global_settings(old_settings)
+
+
 if TYPE_CHECKING:
     from pathlib import Path
 
@@ -154,13 +268,13 @@ def _fast_agent(
                 f"  profile: {profile.value}",
                 f"  runtime_root: {runtime_root}",
                 f"  keep_worktree: {str(keep_worktree).lower()}",
-                "  shell_terminal_timeout_seconds: 0.15",
+                f"  shell_terminal_timeout_seconds: {1 if verification_command else 0.15}",
                 "  max_wall_time_seconds: 30",
                 *(
                     [
                         "  verification:",
                         f"    command: {verification_command}",
-                        "    timeout_seconds: 5",
+                        "    timeout_seconds: 1",
                     ]
                     if verification_command is not None
                     else []
@@ -430,6 +544,156 @@ async def test_full_harness_promotes_without_fixed_verification_and_cleans_workt
 
 @pytest.mark.integration
 @pytest.mark.asyncio
+@pytest.mark.parametrize("verification_command", [None, "test -f result.txt"])
+async def test_full_session_starts_fresh_runs_without_losing_conversation(
+    tmp_path: Path,
+    verification_command: str | None,
+) -> None:
+    from fast_agent.transactional.run_events import RunState
+
+    repository = _git_repository(tmp_path / "repository")
+    old_settings = get_settings()
+    try:
+        fast, _, _ = _fast_agent(
+            tmp_path,
+            profile=TransactionalProfile.FULL,
+            workspace=repository,
+            keep_worktree=False,
+            verification_command=verification_command,
+        )
+        with suppress_interactive_display():
+            async with fast.harness() as harness:
+                session = await harness.session("conversation", agent_name="main")
+                app = session.agent_app
+                agent = cast("McpAgent", app["main"])
+                first = session.transactional_runtime
+                assert first is not None and first.workspace is not None
+                agent._llm = _OneCommandThenDoneLlm("printf first > result.txt")
+                await session.send("Create the first result.")
+                history = [message.model_copy(deep=True) for message in agent.message_history]
+                previous_budget = first.budget.snapshot
+                assert first.controller is not None
+                assert first.controller.state is RunState.PROMOTED
+
+                # Edits made between user turns belong in the next Snapshot.
+                (repository / "user.txt").write_text("user edit\n", encoding="utf-8")
+                llm = _OneCommandThenDoneLlm("cat user.txt >> result.txt")
+                agent._llm = llm
+                await session.send("Append the user's file to the result.")
+
+                second = session.transactional_runtime
+                assert second is not None and second.controller is not None
+                assert second.run_id != first.run_id
+                assert second.workspace != first.workspace
+                assert second.budget is not first.budget
+                assert first.budget.snapshot.llm_calls == previous_budget.llm_calls
+                assert first.budget.snapshot.tool_calls == previous_budget.tool_calls
+                assert second.budget.snapshot.llm_calls == 2
+                assert second.budget.snapshot.tool_calls == 1
+                assert second.controller.state is RunState.PROMOTED
+                assert session.agent_app is app
+                assert session.agent_app["main"] is agent
+                assert agent.message_history[: len(history)] == history
+                assert llm.final_request is not None
+                assert any(
+                    "Create the first result." in (message.last_text() or "")
+                    for message in llm.final_request
+                )
+                assert (repository / "result.txt").read_text() == "firstuser edit\n"
+                assert not first.workspace.exists()
+                assert second.run_event_store is not None
+                kinds = [
+                    item.event.kind for item in second.run_event_store.events_for_run(second.run_id)
+                ]
+                assert (RunEventKind.VERIFIED in kinds) == (verification_command is not None)
+    finally:
+        update_global_settings(old_settings)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command",
+    ["cat tracked.txt", "printf changed > tracked.txt; printf 'user edit\\n' > tracked.txt"],
+    ids=["read-only", "reverted-edit"],
+)
+async def test_unchanged_turn_skips_verifier_but_next_changed_turn_verifies(
+    tmp_path: Path, command: str
+) -> None:
+    from fast_agent.transactional.run_events import RunState
+
+    repository = _git_repository(tmp_path / "repository")
+    (repository / "tracked.txt").write_text("user edit\n", encoding="utf-8")
+    old_settings = get_settings()
+    try:
+        fast, _, _ = _fast_agent(
+            tmp_path,
+            profile=TransactionalProfile.FULL,
+            workspace=repository,
+            verification_command="test -f result.txt",
+        )
+        with suppress_interactive_display():
+            async with fast.harness() as harness:
+                session = await harness.session("conversation", agent_name="main")
+                agent = cast("McpAgent", session.agent_app["main"])
+                agent._llm = _OneCommandThenDoneLlm(command)
+                await session.send("Inspect the current file.")
+                first = session.transactional_runtime
+                assert first is not None and first.controller is not None
+                assert first.controller.state is RunState.AGENT_COMPLETED
+                assert first.run_event_store is not None
+                kinds = [
+                    item.event.kind for item in first.run_event_store.events_for_run(first.run_id)
+                ]
+                assert RunEventKind.VERIFICATION_STARTED not in kinds
+                assert RunEventKind.PROMOTION_APPLIED not in kinds
+                assert (repository / "tracked.txt").read_text() == "user edit\n"
+
+                agent._llm = _OneCommandThenDoneLlm("printf result > result.txt")
+                await session.send("Now create a result.")
+                second = session.transactional_runtime
+                assert second is not None and second.controller is not None
+                assert second.run_id != first.run_id
+                assert second.controller.state is RunState.PROMOTED
+                assert second.run_event_store is not None
+                kinds = [
+                    item.event.kind for item in second.run_event_store.events_for_run(second.run_id)
+                ]
+                assert RunEventKind.VERIFIED in kinds
+                assert (repository / "result.txt").read_text() == "result"
+    finally:
+        update_global_settings(old_settings)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
+async def test_full_session_does_not_restart_a_failed_run(tmp_path: Path) -> None:
+    from fast_agent.transactional.run_controller import TransactionalRunTerminatedError
+
+    repository = _git_repository(tmp_path / "repository")
+    old_settings = get_settings()
+    try:
+        fast, _, _ = _fast_agent(
+            tmp_path,
+            profile=TransactionalProfile.FULL,
+            workspace=repository,
+        )
+        with suppress_interactive_display():
+            async with fast.harness() as harness:
+                session = await harness.session("failed-run", agent_name="main")
+                runtime = session.transactional_runtime
+                assert runtime is not None and runtime.controller is not None
+                runtime.controller.fail("shell termination could not be confirmed")
+                with pytest.raises(TransactionalRunTerminatedError):
+                    await session.send("Try another command")
+                assert session.transactional_runtime is runtime
+                assert runtime.budget.snapshot.llm_calls == 0
+    finally:
+        update_global_settings(old_settings)
+
+
+@pytest.mark.integration
+@pytest.mark.asyncio
 @pytest.mark.skipif(os.name == "nt", reason="process death assertion uses Unix signals")
 async def test_full_harness_timeout_restores_checkpoint_and_hands_off_to_llm(
     tmp_path: Path,
@@ -510,7 +774,6 @@ async def test_full_harness_timeout_restores_checkpoint_and_hands_off_to_llm(
                 RunEventKind.RECOVERY_STARTED,
                 RunEventKind.RECOVERED,
                 RunEventKind.AGENT_COMPLETED,
-                RunEventKind.PROMOTION_APPLIED,
             ]
 
             artifacts = b"\n".join(

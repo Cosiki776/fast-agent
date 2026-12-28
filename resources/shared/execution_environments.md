@@ -17,6 +17,11 @@ environments:
     type: local
     cwd: .
 
+  txagent-sandbox:
+    type: bubblewrap
+    cwd: .
+    network: approved
+
   ubuntu:
     type: docker
     image: ubuntu:24.04
@@ -42,6 +47,7 @@ environments:
 - `default_environment` must name `local` or a configured environment.
 - Environment names starting with `_` are reserved.
 - Environment specs reject unknown fields.
+- Bubblewrap is Linux-only, exposes only the selected workspace as writable, and fails closed when `bwrap` is unavailable.
 - Docker specs require exactly one of `image` or `container`.
 - Docker mount sources are resolved against the workspace root; use `mounts`, not volume flags in `docker_args`.
 - Hugging Face `volume_mounts` use `hf://[models|datasets|spaces|buckets]/namespace/name[/path]:/mount/path[:ro|:rw]`; omitted type defaults to models.
@@ -57,6 +63,15 @@ environments:
 | `type` | `Literal['local']` | `'local'` | Use the host local shell. |  |
 | `cwd` | `str \| None` | `None` | Working directory for local shell and file tools. Relative paths resolve against the workspace root. | `'.'` |
 | `env` | `dict[str, str]` | `{}` | Environment variables applied to shell execution. | `{'PYTHONUNBUFFERED': '1'}` |
+
+### Bubblewrap Environment
+
+| Field | Type | Default | Description | Examples |
+| --- | --- | --- | --- | --- |
+| `type` | `Literal['bubblewrap']` | `required` | Run each shell and filesystem operation in a Bubblewrap sandbox. |  |
+| `cwd` | `str \| None` | `None` | Writable workspace exposed inside the sandbox. Relative paths resolve against the workspace root. A full transactional Run rebinds this to its Worktree. | `'.'` |
+| `env` | `dict[str, str]` | `{}` | Explicit environment variables added after clearing the host environment. |  |
+| `network` | `Literal['none', 'approved']` | `'approved'` | Network policy. `none` always isolates the network; `approved` shares the host network only for a single Policy-approved call. |  |
 
 ### Docker Environment
 

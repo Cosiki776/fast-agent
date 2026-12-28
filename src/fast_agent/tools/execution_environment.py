@@ -318,6 +318,15 @@ class ShellEnvironmentWithFilesystem(ShellEnvironment, EnvironmentFilesystem, Pr
     pass
 
 
+@runtime_checkable
+class WorkspaceBindableEnvironment(Protocol):
+    """Environment whose writable workspace can follow a transactional Run worktree."""
+
+    def bind_workspace(self, workspace: Path, *, read_only: bool = False) -> None:
+        """Replace the exposed workspace and select whether host writes are permitted."""
+        ...
+
+
 async def execute_shell(
     environment: ShellEnvironment,
     command: str,

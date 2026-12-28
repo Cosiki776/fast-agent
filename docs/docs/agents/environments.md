@@ -1,6 +1,6 @@
 ---
 title: Execution Environments
-description: Run shell and filesystem tools in local, Docker, Hugging Face, or custom environments.
+description: Run shell and filesystem tools in local, Bubblewrap, Docker, Hugging Face, or custom environments.
 social:
   title: Execution Environments
   tagline: Set up local, containerised and remote sandboxes where harness shell commands run.
@@ -22,7 +22,7 @@ the CLI.
 
 By default, fast-agent uses the implicit `local` environment. To start fast-agent with local shell access simply use `fast-agent -x`. 
 
-You can switch to Docker, a Hugging Face Sandbox, or a custom adapter without changing agent
+You can switch to Bubblewrap, Docker, a Hugging Face Sandbox, or a custom adapter without changing agent
 definitions.
 
 ```python
@@ -59,6 +59,11 @@ against the workspace.
 default_environment: ubuntu
 
 environments:
+  txagent-sandbox:
+    type: bubblewrap
+    cwd: .
+    network: approved
+
   ubuntu:
     type: docker
     image: ubuntu:24.04
@@ -102,6 +107,37 @@ fast-agent go --environment ubuntu -x
 
 Omitting `environment=` uses `default_environment`; if no default is configured,
 `local` is used.
+
+### Bubblewrap workspace sandbox
+
+On Linux, `bubblewrap` provides a lightweight sandbox for local Coding Agent
+tasks without building a container image:
+
+```yaml
+default_environment: txagent-sandbox
+
+environments:
+  txagent-sandbox:
+    type: bubblewrap
+    cwd: .
+    network: approved
+```
+
+Each shell or structured file operation receives fresh mount, PID, and network
+namespaces. The selected workspace is the only host-backed writable mount;
+`/tmp` is a private tmpfs and common system paths are read-only. With the full
+transactional Runtime, the environment is rebound to the Run Worktree before
+the first potential write; before that switch, the source workspace is mounted
+read-only. Configured completion verification uses the same boundary. Startup
+fails when `bwrap` or unprivileged user namespaces are unavailable; there is no
+unsandboxed fallback.
+
+`network: approved` keeps the network namespace isolated by default. When
+Policy classifies one Shell command as an external network operation, the user
+approves it, and the approval context still matches immediately before
+execution, only that Bubblewrap invocation shares the host network. The next
+tool call is isolated again. Use `network: none` to disable network access even
+for approved calls.
 
 ## Which file tools do agents get?
 

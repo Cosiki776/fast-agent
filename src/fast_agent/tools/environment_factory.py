@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
 from fast_agent.core.logging.logger import get_logger
 from fast_agent.paths import resolve_settings_start_path
 from fast_agent.tools.environment_config import (
+    BubblewrapEnvironmentSpec,
     CustomEnvironmentSpec,
     DockerEnvironmentSpec,
     EnvironmentSpecModel,
@@ -61,6 +62,8 @@ def _build_unwrapped_environment(
 ) -> ShellEnvironment:
     if isinstance(spec, LocalEnvironmentSpec):
         return _build_local_environment(spec, settings=settings, workspace_root=workspace_root)
+    if isinstance(spec, BubblewrapEnvironmentSpec):
+        return _build_bubblewrap_environment(spec, settings=settings, workspace_root=workspace_root)
     if isinstance(spec, DockerEnvironmentSpec):
         return _build_docker_environment(spec, workspace_root=workspace_root)
     if isinstance(spec, HuggingFaceEnvironmentSpec):
@@ -91,6 +94,29 @@ def _build_local_environment(
         working_directory=working_directory,
         config=settings,
         default_env=spec.env,
+    )
+
+
+def _build_bubblewrap_environment(
+    spec: BubblewrapEnvironmentSpec,
+    *,
+    settings: Settings | None,
+    workspace_root: Path,
+) -> ShellEnvironment:
+    from fast_agent.tools.bubblewrap_environment import BubblewrapEnvironment
+
+    working_directory = (
+        _resolve_workspace_path(spec.cwd, workspace_root) if spec.cwd else workspace_root
+    )
+    shell_settings = settings.shell_execution if settings is not None else None
+    return BubblewrapEnvironment(
+        workspace=working_directory,
+        timeout_seconds=shell_settings.timeout_seconds if shell_settings is not None else 90,
+        warning_interval_seconds=(
+            shell_settings.warning_interval_seconds if shell_settings is not None else 30
+        ),
+        default_env=spec.env,
+        network=spec.network,
     )
 
 

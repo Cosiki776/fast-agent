@@ -3,11 +3,13 @@ from pathlib import Path
 
 import pytest
 
+from fast_agent.tools.bubblewrap_environment import BubblewrapEnvironment
 from fast_agent.tools.docker_shell_environment import (
     DockerManagedShellEnvironment,
     DockerMountedEnvironment,
 )
 from fast_agent.tools.environment_config import (
+    BubblewrapEnvironmentSpec,
     CustomEnvironmentSpec,
     DockerEnvironmentSpec,
     EnvironmentMountSpec,
@@ -32,6 +34,19 @@ def test_build_local_environment_resolves_cwd_against_workspace(tmp_path: Path) 
 
     assert isinstance(environment, LocalShellExecutor)
     assert environment.working_directory() == subdir
+
+
+def test_build_bubblewrap_environment_resolves_workspace(tmp_path: Path) -> None:
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+
+    environment = build_environment(
+        BubblewrapEnvironmentSpec(type="bubblewrap", cwd="."),
+        workspace_root=workspace,
+    )
+
+    assert isinstance(environment, BubblewrapEnvironment)
+    assert environment.cwd == str(workspace)
 
 
 def test_build_docker_environment_resolves_mount_sources_against_workspace(

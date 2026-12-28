@@ -8,6 +8,7 @@ from uuid import uuid4
 from pydantic import BaseModel, ConfigDict, Field
 
 from fast_agent.tools.execution_environment import ShellExecutionRequest
+from fast_agent.tools.execution_permissions import network_access_scope
 from fast_agent.transactional.execution import ToolExecutionRequest
 from fast_agent.transactional.governance import GovernanceDisposition, ToolGovernanceGate
 from fast_agent.transactional.models import RunId, ToolCallId, ToolEffect, new_run_id
@@ -68,6 +69,7 @@ class CompletionVerifier:
         self._run_id = run_id or new_run_id()
 
     async def verify(self, spec: VerificationSpec, workspace: Path) -> VerificationResult:
+        network_access = False
         if self._governance_gate is not None:
             decision = await self._governance_gate.evaluate(
                 ToolExecutionRequest(
@@ -87,13 +89,15 @@ class CompletionVerifier:
                     f"Completion verification refused by policy: {decision.reason}. "
                     "Review the verification configuration; no result will be promoted."
                 )
-        execution = await self._environment.execute(
-            ShellExecutionRequest(
-                command=spec.command,
-                cwd=str(workspace),
-                timeout=spec.timeout_seconds,
+            network_access = decision.network_access
+        with network_access_scope(network_access):
+            execution = await self._environment.execute(
+                ShellExecutionRequest(
+                    command=spec.command,
+                    cwd=str(workspace),
+                    timeout=spec.timeout_seconds,
+                )
             )
-        )
         result = execution.result
         stdout = result.stdout.encode()
         stderr = result.stderr.encode()

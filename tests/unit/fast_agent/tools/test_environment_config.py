@@ -3,11 +3,26 @@ from pydantic import TypeAdapter, ValidationError
 
 from fast_agent.config import Settings
 from fast_agent.tools.environment_config import (
+    BubblewrapEnvironmentSpec,
     DockerEnvironmentSpec,
     EnvironmentSpec,
     HuggingFaceEnvironmentSpec,
     parse_huggingface_volume_mount,
 )
+
+
+def test_bubblewrap_environment_accepts_explicit_environment() -> None:
+    spec = BubblewrapEnvironmentSpec(type="bubblewrap", cwd=".", env={"PYTHONUNBUFFERED": "1"})
+
+    assert spec.cwd == "."
+    assert spec.env == {"PYTHONUNBUFFERED": "1"}
+    assert spec.network == "approved"
+
+
+def test_bubblewrap_environment_can_disable_approved_network() -> None:
+    spec = BubblewrapEnvironmentSpec(type="bubblewrap", network="none")
+
+    assert spec.network == "none"
 
 
 def test_docker_environment_requires_image_or_container() -> None:

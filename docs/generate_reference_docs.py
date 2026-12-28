@@ -764,6 +764,7 @@ def _environment_model_fields_table(title: str, model: Any) -> str:
 def generate_execution_environments_internal_resource() -> str:
     """Generate internal-resource guidance for execution environment config from schema annotations."""
     from fast_agent.tools.environment_config import (
+        BubblewrapEnvironmentSpec,
         CustomEnvironmentSpec,
         DockerEnvironmentSpec,
         EnvironmentMountSpec,
@@ -791,6 +792,10 @@ def generate_execution_environments_internal_resource() -> str:
     lines.append("  local:\n")
     lines.append("    type: local\n")
     lines.append("    cwd: .\n\n")
+    lines.append("  txagent-sandbox:\n")
+    lines.append("    type: bubblewrap\n")
+    lines.append("    cwd: .\n")
+    lines.append("    network: approved\n\n")
     lines.append("  ubuntu:\n")
     lines.append("    type: docker\n")
     lines.append("    image: ubuntu:24.04\n")
@@ -813,6 +818,10 @@ def generate_execution_environments_internal_resource() -> str:
     lines.append("- `default_environment` must name `local` or a configured environment.\n")
     lines.append("- Environment names starting with `_` are reserved.\n")
     lines.append("- Environment specs reject unknown fields.\n")
+    lines.append(
+        "- Bubblewrap is Linux-only, exposes only the selected workspace as writable, "
+        "and fails closed when `bwrap` is unavailable.\n"
+    )
     lines.append("- Docker specs require exactly one of `image` or `container`.\n")
     lines.append(
         "- Docker mount sources are resolved against the workspace root; use `mounts`, "
@@ -829,6 +838,9 @@ def generate_execution_environments_internal_resource() -> str:
     lines.append("- Put tokens/secrets in `fast-agent.secrets.yaml` or environment variables.\n\n")
     lines.append("## Field Reference\n\n")
     lines.append(_environment_model_fields_table("Local Environment", LocalEnvironmentSpec))
+    lines.append(
+        _environment_model_fields_table("Bubblewrap Environment", BubblewrapEnvironmentSpec)
+    )
     lines.append(_environment_model_fields_table("Docker Environment", DockerEnvironmentSpec))
     lines.append(_environment_model_fields_table("Docker Mount", EnvironmentMountSpec))
     lines.append(

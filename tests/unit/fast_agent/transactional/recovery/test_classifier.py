@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import pytest
 from mcp.types import CallToolResult, TextContent
 
@@ -11,6 +13,9 @@ from fast_agent.transactional.recovery.classifier import (
     FailureKind,
     LocalCodingEffectClassifier,
 )
+
+if TYPE_CHECKING:
+    from pathlib import Path
 
 
 def _request(tool_name: str, *, server_name: str | None = None) -> ToolExecutionRequest:
@@ -38,6 +43,12 @@ def test_local_effect_classifier_only_trusts_explicit_rules() -> None:
     classifier = LocalCodingEffectClassifier()
 
     assert classifier(_request("read_text_file")) is ToolEffect.READ
+    assert classifier(_request("poll_process")) is ToolEffect.READ
+    assert (
+        classifier(_request("poll_process", server_name="external")) is ToolEffect.EXTERNAL_UNKNOWN
+    )
+    assert classifier(_request("terminate_process")) is ToolEffect.EXTERNAL_UNKNOWN
+    assert classifier(_request("process")) is ToolEffect.WORKSPACE_WRITE
     assert classifier(_request("write_text_file")) is ToolEffect.WORKSPACE_WRITE
     assert classifier(_request("edit_file")) is ToolEffect.WORKSPACE_WRITE
     assert classifier(_request("bash")) is ToolEffect.WORKSPACE_WRITE
@@ -82,6 +93,78 @@ def test_failure_signature_is_stable_for_equivalent_whitespace() -> None:
     second = classifier.classify("bash", _error("failed", " same   assertion failed "))
 
     assert first.signature == second.signature
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        ('  File "src/main.py", line 45, in run', '  File "src/main.py", line 91, in run'),
+        ('  File "src/main.py", line 45', '  File "src/main.py", line 91'),
+        ("src/main.c:10:5: error: missing symbol", "src/main.c:20:8: error: missing symbol"),
+        ("<app.Client object at 0x123abc>", "<app.Client object at 0x456def>"),
+        ("2024-05-20 10:00:00 ERROR failed", "2024-05-21 11:12:13 ERROR failed"),
+        ("[2024-05-20T10:00:00.123Z] ERROR failed", "[2024-05-21T11:12:13.456Z] ERROR failed"),
+        (
+            "Trace ID: 123e4567-e89b-12d3-a456-426614174000",
+            "Trace ID: 223e4567-e89b-12d3-a456-426614174999",
+        ),
+    ],
+)
+def test_recognized_diagnostic_noise_does_not_change_signature(first: str, second: str) -> None:
+    classifier = FailureClassifier()
+    first_result = _error("failed", first)
+    original = first_result.model_dump_json()
+    classified = classifier.classify("execute", first_result)
+    assert (
+        classified.signature == classifier.classify("execute", _error("failed", second)).signature
+    )
+    assert classified.summary == first
+    assert first_result.model_dump_json() == original
+
+
+@pytest.mark.parametrize(
+    "first,second",
+    [
+        ("No module named 'requests'", "No module named 'numpy'"),
+        ('File "src/a.py", line 1', 'File "src/b.py", line 2'),
+        ("expected 10, got 11", "expected 10, got 12"),
+        ("invalid input at line 10, column 5", "invalid input at line 11, column 6"),
+        ("invalid date: 2024-05-20 10:00:00", "invalid date: 2024-05-21 10:00:00"),
+        ("invalid value 0x123abc", "invalid value 0x456def"),
+        ("Thread-3 failed", "Thread-4 failed"),
+        ("[PID 12345] failed", "[PID 23456] failed"),
+        ("/tmp/unknown-123/file.py failed", "/tmp/unknown-456/file.py failed"),
+        (
+            "resource: 123e4567-e89b-12d3-a456-426614174000",
+            "resource: 223e4567-e89b-12d3-a456-426614174999",
+        ),
+        ("commit abc123 failed", "commit def456 failed"),
+    ],
+)
+def test_diagnostic_identity_and_unrecognized_data_remain_distinct(first: str, second: str) -> None:
+    classifier = FailureClassifier()
+    assert (
+        classifier.classify("execute", _error("failed", first)).signature
+        != classifier.classify("execute", _error("failed", second)).signature
+    )
+
+
+def test_workspace_binding_normalizes_root_but_preserves_relative_paths(tmp_path: Path) -> None:
+    first_root = tmp_path / "candidate-1"
+    second_root = tmp_path / "candidate-2"
+    classifier = FailureClassifier(workspace=first_root)
+
+    def signature(path: Path) -> str:
+        return classifier.classify(
+            "execute", _error("failed", f'File "{path}", line 42, in run')
+        ).signature
+
+    first = signature(first_root / "src/app.py")
+    classifier.bind_workspace(second_root)
+    assert signature(second_root / "src/app.py") == first
+    assert signature(second_root / "other/app.py") != first
+    assert signature(tmp_path / "candidate-2-other/src/app.py") != first
+    assert signature(first_root / "src/app.py") != first  # Only the active root is registered.
 
 
 def _shell_failure(process_id: str, output: str = "", exit_code: int = 1) -> CallToolResult:

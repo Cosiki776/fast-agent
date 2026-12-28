@@ -15,6 +15,7 @@ from fast_agent.tools.apply_patch_tool import APPLY_PATCH_INPUT_FIELD, APPLY_PAT
 from fast_agent.transactional.checkpoint._git import is_within
 from fast_agent.transactional.checkpoint.snapshot import is_safe_snapshot_path
 from fast_agent.transactional.models import ToolEffect
+from fast_agent.transactional.read_only_shell import read_only_shell_paths
 from fast_agent.utils.tool_names import is_shell_command_tool_name, matches_tool_name
 
 if TYPE_CHECKING:
@@ -25,7 +26,7 @@ if TYPE_CHECKING:
     from fast_agent.transactional.execution import ToolExecutionRequest
 
 
-POLICY_VERSION = "coding-v4"
+POLICY_VERSION = "coding-v5"
 
 _PATH_ARGUMENTS = ("path", "cwd", "working_directory")
 _PATCH_PATH = re.compile(r"^\*\*\* (?:Add|Delete|Update) File: (.+)$", re.MULTILINE)
@@ -171,6 +172,12 @@ class CodingToolPolicy:
         self._transactional_root = transactional_root.resolve()
         self._max_shell_timeout_seconds = max_shell_timeout_seconds
         self._max_shell_output_bytes = max_shell_output_bytes
+        self._source_workspace: Path | None = None
+
+    def bind_workspace(self, workspace: Path) -> None:
+        """Switch admission to the candidate while retaining the protected source root."""
+        self._source_workspace = self._workspace
+        self._workspace = workspace.resolve()
 
     def evaluate(
         self,
@@ -224,7 +231,10 @@ class CodingToolPolicy:
             else ((cwd or self._workspace) / candidate).resolve()
         )
         if not is_within(resolved, self._workspace):
-            return f"path escapes the Run worktree: {raw_path}"
+            reason = f"path escapes the Run worktree: {raw_path}"
+            if self._source_workspace is not None:
+                reason += f"; active workspace: {self._workspace}"
+            return reason
         if is_within(resolved, self._transactional_root):
             return f"path targets transactional runtime data: {raw_path}"
 
@@ -238,6 +248,15 @@ class CodingToolPolicy:
 
     def _shell_decision(self, request: ToolExecutionRequest) -> GovernanceDecision | None:
         command = request.arguments.get("command")
+        if (
+            isinstance(command, str)
+            and self._source_workspace is not None
+            and str(self._source_workspace) in command
+        ):
+            return GovernanceDecision.deny(
+                "command references the original workspace; use candidate-relative paths "
+                f"in {self._workspace}"
+            )
         if not isinstance(command, str) or not command.strip():
             return GovernanceDecision.deny("shell command must be non-empty")
 
@@ -259,8 +278,17 @@ class CodingToolPolicy:
         ):
             return GovernanceDecision.deny("shell output limit exceeds the coding policy limit")
 
-        # Deliberately avoid treating arbitrary command tokens as paths. Shell
-        # syntax is too dynamic for this application policy to be a sandbox.
+        # Only the narrowly parsed READ forms have known literal path operands.
+        # Do not treat arbitrary Shell tokens as paths.
+        read_paths = read_only_shell_paths(command)
+        if read_paths is not None:
+            raw_cwd = request.arguments.get("cwd", request.arguments.get("working_directory"))
+            cwd = self._workspace
+            if isinstance(raw_cwd, str):
+                cwd = (self._workspace / raw_cwd).resolve()
+            for path in read_paths:
+                if denial := self._validate_path(path, cwd=cwd):
+                    return GovernanceDecision.deny(denial)
         normalized = " ".join(command.split())
         if _SHELL_PRIVILEGE_ESCALATION.search(normalized):
             return GovernanceDecision.deny("privilege escalation command is forbidden")

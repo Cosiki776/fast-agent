@@ -53,6 +53,7 @@ class CheckpointMetadata:
     run_id: RunId
     baseline_commit: str
     workspace_version: WorkspaceVersion
+    index_sha256: str
     files: tuple[WorkspaceFile, ...]
 
 
@@ -62,11 +63,14 @@ class CheckpointManager:
     def __init__(self, worktree: WorktreeMetadata, checkpoints_root: Path) -> None:
         self.worktree = worktree
         self.checkpoints_root = checkpoints_root.resolve()
+        self.objects_root = self.checkpoints_root / "objects"
+        self._references: dict[CheckpointId, frozenset[str]] = {}
         if is_within(self.checkpoints_root, worktree.repository_root) or is_within(
             self.checkpoints_root, worktree.worktree_path
         ):
             raise WorkspaceError("Checkpoint root must be outside source and Run worktrees")
         self.checkpoints_root.mkdir(parents=True, exist_ok=True)
+        self.objects_root.mkdir(parents=True, exist_ok=True)
         if repository_root(worktree.worktree_path) != worktree.worktree_path.resolve():
             raise WorkspaceError("Checkpoint worktree is not a repository root")
 
@@ -75,28 +79,46 @@ class CheckpointManager:
         workspace_version = _workspace_version(files)
         checkpoint_id = CheckpointId(uuid4().hex)
         checkpoint_dir = self._checkpoint_dir(checkpoint_id)
-        snapshot_dir = checkpoint_dir / "files"
-        snapshot_dir.mkdir(parents=True)
 
-        for entry in files:
-            if entry.exists:
-                _copy_workspace_entry(
-                    _workspace_path(self.worktree.worktree_path, entry.path),
-                    snapshot_dir / entry.path,
-                )
-        shutil.copy2(git_path(self.worktree.worktree_path, "index"), checkpoint_dir / "index")
+        references: set[str] = set()
+        try:
+            for entry in files:
+                if entry.exists and entry.symlink_target is None:
+                    content = _workspace_path(self.worktree.worktree_path, entry.path).read_bytes()
+                    digest = _content_digest(content)
+                    if digest != entry.content_sha256:
+                        raise WorkspaceDivergenceError(
+                            f"Workspace changed while checkpointing: {entry.path}"
+                        )
+                    self._put_object(digest, content)
+                    references.add(digest)
+            index_content = git_path(self.worktree.worktree_path, "index").read_bytes()
+            index_sha256 = _content_digest(index_content)
+            self._put_object(index_sha256, index_content)
+            references.add(index_sha256)
+        except BaseException:
+            self._delete_unreferenced_objects(references)
+            raise
 
         metadata = CheckpointMetadata(
             checkpoint_id=checkpoint_id,
             run_id=self.worktree.run_id,
             baseline_commit=self.worktree.baseline_commit,
             workspace_version=workspace_version,
+            index_sha256=index_sha256,
             files=files,
         )
-        (checkpoint_dir / "manifest.json").write_text(
-            json.dumps(asdict(metadata), sort_keys=True, separators=(",", ":")),
-            encoding="utf-8",
-        )
+        checkpoint_dir.mkdir(parents=True)
+        try:
+            (checkpoint_dir / "manifest.json").write_text(
+                json.dumps(asdict(metadata), sort_keys=True, separators=(",", ":")),
+                encoding="utf-8",
+            )
+        except BaseException:
+            shutil.rmtree(checkpoint_dir)
+            self._delete_unreferenced_objects(references)
+            raise
+        self._references[checkpoint_id] = frozenset(references)
         return metadata
 
     def restore(self, checkpoint: CheckpointMetadata) -> WorkspaceVersion:
@@ -111,14 +133,23 @@ class CheckpointManager:
                 )
             path.unlink(missing_ok=True)
 
-        checkpoint_dir = self._checkpoint_dir(checkpoint.checkpoint_id)
-        shutil.copy2(checkpoint_dir / "index", git_path(self.worktree.worktree_path, "index"))
+        _write_bytes(
+            git_path(self.worktree.worktree_path, "index"),
+            self._read_object(checkpoint.index_sha256),
+        )
         for entry in checkpoint.files:
             if entry.exists:
-                _copy_workspace_entry(
-                    checkpoint_dir / "files" / entry.path,
-                    _workspace_path(self.worktree.worktree_path, entry.path),
-                )
+                destination = _workspace_path(self.worktree.worktree_path, entry.path)
+                if entry.symlink_target is not None:
+                    destination.parent.mkdir(parents=True, exist_ok=True)
+                    destination.symlink_to(entry.symlink_target)
+                else:
+                    assert entry.content_sha256 is not None
+                    _write_workspace_file(
+                        destination,
+                        self._read_object(entry.content_sha256),
+                        executable=entry.executable,
+                    )
         _remove_empty_directories(self.worktree.worktree_path)
 
         restored = _workspace_version(self._workspace_files())
@@ -127,6 +158,23 @@ class CheckpointManager:
                 f"Restored workspace version {restored} does not match {checkpoint.workspace_version}"
             )
         return restored
+
+    def release(self, checkpoint: CheckpointMetadata) -> None:
+        """Release one rollback point and any content no longer referenced by another."""
+
+        self._validate_checkpoint(checkpoint)
+        references = self._references.get(checkpoint.checkpoint_id, frozenset())
+        shutil.rmtree(self._checkpoint_dir(checkpoint.checkpoint_id))
+        self._references.pop(checkpoint.checkpoint_id, None)
+        self._delete_unreferenced_objects(references)
+
+    def _delete_unreferenced_objects(self, candidates: set[str] | frozenset[str]) -> None:
+        retained = set().union(*self._references.values()) if self._references else set()
+        for digest in candidates - retained:
+            object_path = self._object_path(digest)
+            object_path.unlink(missing_ok=True)
+            if object_path.parent != self.objects_root and not any(object_path.parent.iterdir()):
+                object_path.parent.rmdir()
 
     def current_version(self) -> WorkspaceVersion:
         return _workspace_version(self._workspace_files())
@@ -173,6 +221,29 @@ class CheckpointManager:
         if not (checkpoint_dir / "manifest.json").is_file():
             raise WorkspaceError(f"Checkpoint does not exist: {checkpoint.checkpoint_id}")
 
+    def _put_object(self, digest: str, content: bytes) -> None:
+        path = self._object_path(digest)
+        if path.is_file():
+            return
+        path.parent.mkdir(parents=True, exist_ok=True)
+        temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+        temporary.write_bytes(content)
+        os.replace(temporary, path)
+
+    def _read_object(self, digest: str) -> bytes:
+        path = self._object_path(digest)
+        if not path.is_file():
+            raise WorkspaceDivergenceError(f"Checkpoint object is missing: {digest}")
+        content = path.read_bytes()
+        if _content_digest(content) != digest:
+            raise WorkspaceDivergenceError(f"Checkpoint object is corrupted: {digest}")
+        return content
+
+    def _object_path(self, digest: str) -> Path:
+        if len(digest) != 64 or any(character not in "0123456789abcdef" for character in digest):
+            raise WorkspaceError("Checkpoint object digest must be lowercase SHA-256")
+        return self.objects_root / digest[:2] / digest
+
 
 def _validate_supported_repository(root: Path) -> None:
     modes = git(root, "ls-files", "--stage").splitlines()
@@ -194,7 +265,7 @@ def _workspace_file(root: Path, relative_path: str, kind: WorkspaceFileKind) -> 
         return WorkspaceFile(relative_path, kind, False, False, None, None)
     if path.is_symlink():
         target = os.readlink(path)
-        digest = hashlib.sha256(target.encode()).hexdigest()
+        digest = _content_digest(target.encode())
         return WorkspaceFile(relative_path, kind, True, False, digest, target)
     if not path.is_file():
         raise UnsupportedWorkspaceError(f"Workspace entry is not a file: {relative_path}")
@@ -204,7 +275,7 @@ def _workspace_file(root: Path, relative_path: str, kind: WorkspaceFileKind) -> 
         kind,
         True,
         bool(path.stat().st_mode & 0o111),
-        hashlib.sha256(content).hexdigest(),
+        _content_digest(content),
         None,
     )
 
@@ -230,12 +301,21 @@ def _workspace_path(root: Path, relative_path: str) -> Path:
     return destination
 
 
-def _copy_workspace_entry(source: Path, destination: Path) -> None:
+def _content_digest(content: bytes) -> str:
+    return hashlib.sha256(content).hexdigest()
+
+
+def _write_bytes(destination: Path, content: bytes) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
-    if source.is_symlink():
-        destination.symlink_to(os.readlink(source))
-    else:
-        shutil.copy2(source, destination)
+    temporary = destination.with_name(f".{destination.name}.{uuid4().hex}.tmp")
+    temporary.write_bytes(content)
+    os.replace(temporary, destination)
+
+
+def _write_workspace_file(destination: Path, content: bytes, *, executable: bool) -> None:
+    _write_bytes(destination, content)
+    mode = destination.stat().st_mode
+    destination.chmod(mode | 0o111 if executable else mode & ~0o111)
 
 
 def _remove_empty_directories(root: Path) -> None:

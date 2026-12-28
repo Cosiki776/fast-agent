@@ -1003,6 +1003,7 @@ class AgentHarness:
         runtime, worktree_manager = resources
         try:
             instance = await self._create_instance(runtime)
+            self._bind_deferred_workspace(instance, runtime)
         except Exception:
             runtime.close()
             if worktree_manager is not None and runtime.worktree is not None:
@@ -1044,13 +1045,10 @@ class AgentHarness:
                 self._fast_agent.workspace_root,
                 runtime_root / "snapshots",
             )
-            snapshot = snapshot_manager.capture()
             worktree_manager = WorktreeManager(
                 self._fast_agent.workspace_root,
                 runtime_root / "worktrees",
             )
-            worktree = worktree_manager.create(run_id, baseline=snapshot.base_commit)
-            snapshot_manager.materialize(snapshot, worktree)
 
         runtime = TransactionalRuntimeAssembler(transactional, runtime_root / "runs").assemble(
             run_id=run_id,
@@ -1058,10 +1056,29 @@ class AgentHarness:
             permission_handler=self._transactional_permission_handler,
             snapshot_manager=snapshot_manager,
             snapshot=snapshot,
+            worktree_manager=worktree_manager,
         )
         if runtime is None:
             raise RuntimeError("Transactional runtime assembly unexpectedly returned baseline")
         return runtime, worktree_manager
+
+    @staticmethod
+    def _bind_deferred_workspace(instance: AgentInstance, runtime: TransactionalRuntime) -> None:
+        from functools import partial
+
+        from fast_agent.agents.mcp_agent import McpAgent
+
+        if runtime.workspace_state is None:
+            return
+        for agent in instance.agents.values():
+            if isinstance(agent, McpAgent):
+                runtime.workspace_state.on_activate.append(
+                    partial(
+                        agent.bind_transactional_workspace,
+                        shell_terminal_timeout_seconds=runtime.shell_terminal_timeout_seconds,
+                        remaining_run_seconds=runtime.budget.remaining_wall_time_seconds,
+                    )
+                )
 
     async def _renew_transactional_run(self, record: _HarnessSessionRecord) -> None:
         from fast_agent.agents.llm_agent import LlmAgent
@@ -1072,7 +1089,13 @@ class AgentHarness:
         previous = record.transactional_runtime
         if previous is None or previous.controller is None:
             return
-        if previous.controller.state not in {
+        source_invalidated = (
+            previous.controller.state is RunState.FAILED
+            and previous.workspace_state is not None
+            and previous.workspace_state.source_changed
+            and previous.worktree is None
+        )
+        if not source_invalidated and previous.controller.state not in {
             RunState.PROMOTED,
             RunState.VERIFIED,
             RunState.AGENT_COMPLETED,
@@ -1097,6 +1120,7 @@ class AgentHarness:
                         )
                 if isinstance(agent, LlmAgent):
                     _apply_transactional_budget_hooks(agent, runtime.budget)
+            self._bind_deferred_workspace(record.instance, runtime)
         except BaseException:
             runtime.close()
             if manager is not None and runtime.worktree is not None:

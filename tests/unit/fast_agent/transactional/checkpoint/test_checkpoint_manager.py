@@ -126,11 +126,47 @@ def test_restore_preserves_ignored_and_outside_files(tmp_path: Path) -> None:
 def test_restore_detects_corrupted_checkpoint_content(tmp_path: Path) -> None:
     _, manager = _worktree(tmp_path)
     checkpoint = manager.create()
-    snapshot = tmp_path / "checkpoints" / checkpoint.checkpoint_id / "files" / "tracked.txt"
-    snapshot.write_text("corrupted\n", encoding="utf-8")
+    tracked = next(entry for entry in checkpoint.files if entry.path == "tracked.txt")
+    assert tracked.content_sha256 is not None
+    object_path = (
+        tmp_path / "checkpoints" / "objects" / tracked.content_sha256[:2] / tracked.content_sha256
+    )
+    object_path.write_text("corrupted\n", encoding="utf-8")
 
-    with pytest.raises(WorkspaceDivergenceError, match="does not match"):
+    with pytest.raises(WorkspaceDivergenceError, match="corrupted"):
         manager.restore(checkpoint)
+
+
+def test_checkpoints_share_content_objects_and_release_unreferenced_data(tmp_path: Path) -> None:
+    root, manager = _worktree(tmp_path)
+    first = manager.create()
+    first_objects = {
+        path for path in (tmp_path / "checkpoints" / "objects").rglob("*") if path.is_file()
+    }
+
+    second = manager.create()
+    second_objects = {
+        path for path in (tmp_path / "checkpoints" / "objects").rglob("*") if path.is_file()
+    }
+
+    assert second_objects == first_objects
+    manager.release(first)
+    assert all(path.is_file() for path in second_objects)
+
+    (root / "tracked.txt").write_text("changed\n", encoding="utf-8")
+    third = manager.create()
+    third_objects = {
+        path for path in (tmp_path / "checkpoints" / "objects").rglob("*") if path.is_file()
+    }
+    assert len(third_objects) == len(second_objects) + 1
+
+    manager.release(second)
+    assert (
+        len([path for path in (tmp_path / "checkpoints" / "objects").rglob("*") if path.is_file()])
+        == 2
+    )
+    manager.release(third)
+    assert not any(path.is_file() for path in (tmp_path / "checkpoints" / "objects").rglob("*"))
 
 
 def test_checkpoint_rejects_nested_git_repository(tmp_path: Path) -> None:

@@ -46,16 +46,36 @@ def test_repeated_write_failure_rolls_back_to_first_stable_checkpoint() -> None:
     assert second.failure_count == 2
 
 
-def test_read_retry_and_recovery_budget_are_bounded() -> None:
+def test_reads_leave_recovery_budget_available_for_write_rollback() -> None:
     budget = RunBudgetTracker(RunBudgetLimits(max_recovery_attempts=1))
     controller = RecoveryController(run_budget=budget, repeated_failure_threshold=3)
 
     first = controller.decide(_request("read_text_file"), ToolEffect.READ, _failed_result(), None)
     second = controller.decide(_request("read_text_file"), ToolEffect.READ, _failed_result(), None)
 
-    assert first.action is RecoveryAction.RETRY_READ
-    assert second.action is RecoveryAction.ABORT
+    assert first.action is RecoveryAction.CONTINUE
+    assert second.action is RecoveryAction.CONTINUE
+    assert budget.snapshot.recovery_attempts == 0
+    for _ in range(2):
+        assert (
+            controller.decide(
+                _request(), ToolEffect.WORKSPACE_WRITE, _failed_result(), "checkpoint"
+            ).action
+            is RecoveryAction.CONTINUE
+        )
+    assert (
+        controller.decide(
+            _request(), ToolEffect.WORKSPACE_WRITE, _failed_result(), "checkpoint"
+        ).action
+        is RecoveryAction.ROLLBACK_REPLAN
+    )
     assert budget.snapshot.recovery_attempts == 1
+    assert (
+        controller.decide(
+            _request(), ToolEffect.WORKSPACE_WRITE, _failed_result(), "checkpoint"
+        ).action
+        is RecoveryAction.ABORT
+    )
 
 
 def test_policy_denial_continues_but_divergence_aborts() -> None:
@@ -85,13 +105,13 @@ def test_policy_denial_continues_but_divergence_aborts() -> None:
 
 
 def test_repeated_read_failure_returns_control_without_more_recovery_budget() -> None:
-    budget = RunBudgetTracker(RunBudgetLimits(max_recovery_attempts=1))
+    budget = RunBudgetTracker(RunBudgetLimits(max_recovery_attempts=0))
     controller = RecoveryController(run_budget=budget)
     request = _request("read_text_file")
 
     assert (
         controller.decide(request, ToolEffect.READ, _failed_result(), None).action
-        is RecoveryAction.RETRY_READ
+        is RecoveryAction.CONTINUE
     )
     for expected_count in (2, 3):
         decision = controller.decide(request, ToolEffect.READ, _failed_result(), None)
@@ -99,7 +119,7 @@ def test_repeated_read_failure_returns_control_without_more_recovery_budget() ->
         assert decision.failure_count == expected_count
         assert not decision.budget_exhausted
         assert decision.checkpoint_id is None
-    assert budget.snapshot.recovery_attempts == 1
+    assert budget.snapshot.recovery_attempts == 0
 
 
 def test_repeated_write_without_checkpoint_continues() -> None:

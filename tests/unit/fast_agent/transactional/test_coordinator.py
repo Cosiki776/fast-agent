@@ -57,6 +57,41 @@ TOOL_CALL_ID = ToolCallId("call-1")
 TRANSACTION_ID = TransactionId("transaction-1")
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "command,needs_checkpoint", [("cat notes.txt", False), ("cat notes.txt > out", True)]
+)
+async def test_shell_read_optimization_controls_checkpoint_creation(
+    tmp_path: Path, command: str, needs_checkpoint: bool
+) -> None:
+    checkpoints: list[str] = []
+
+    def checkpoint(request: ToolExecutionRequest) -> str:
+        checkpoints.append(request.tool_name)
+        return "cp-1"
+
+    coordinator, events, _ = _coordinator(tmp_path, checkpoint_creator=checkpoint)
+    call = ToolExecutionRequest(
+        run_id=RUN_ID,
+        tool_call_id=TOOL_CALL_ID,
+        tool_name="execute",
+        arguments={"command": command},
+    )
+
+    async def execute() -> ToolExecutionOutcome:
+        return ToolExecutionOutcome(result=_result("contents"))
+
+    try:
+        await coordinator.coordinate(call, execute)
+        assert bool(checkpoints) is needs_checkpoint
+        assert (
+            any(isinstance(event, ToolCheckpointed) for event in _events(events))
+            is needs_checkpoint
+        )
+    finally:
+        events.close()
+
+
 def _request(tool_name: str = "write_text_file") -> ToolExecutionRequest:
     return ToolExecutionRequest(
         run_id=RUN_ID,
@@ -84,6 +119,7 @@ def _coordinator(
     effect_classifier: ToolEffectClassifier | None = None,
     recovery_controller: RecoveryController | None = None,
     checkpoint_restorer: Callable[[str], str] | None = None,
+    checkpoint_releaser: Callable[[str], None] | None = None,
     run_event_store: SQLiteRunEventStore | None = None,
     transaction_id_factory: Callable[[], TransactionId] = lambda: TRANSACTION_ID,
 ) -> tuple[TransactionCoordinator, SQLiteEventStore, FileArtifactStore]:
@@ -95,6 +131,7 @@ def _coordinator(
         denial_reason=denial_reason,
         checkpoint_creator=checkpoint_creator,
         checkpoint_restorer=checkpoint_restorer,
+        checkpoint_releaser=checkpoint_releaser,
         result_reducer=result_reducer,
         run_budget=run_budget,
         effect_classifier=effect_classifier,
@@ -267,7 +304,7 @@ async def test_uncertain_tool_outcome_fails_run_without_restore(tmp_path: Path) 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("status", ["budget_exhausted", "workspace_divergence", "failed"])
+@pytest.mark.parametrize("status", ["budget_exhausted", "workspace_divergence"])
 async def test_recovery_abort_is_terminal_and_preserves_error_evidence(
     tmp_path: Path, status: str
 ) -> None:
@@ -301,6 +338,42 @@ async def test_recovery_abort_is_terminal_and_preserves_error_evidence(
     finally:
         run_events.close()
         event_store.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["read_text_file", "poll_process"])
+async def test_read_failures_return_original_error_without_handoff_or_recovery(
+    tmp_path: Path,
+    tool_name: str,
+) -> None:
+    budget = RunBudgetTracker(RunBudgetLimits(max_tool_calls=2, max_recovery_attempts=0))
+    ids = iter((TransactionId("read-1"), TransactionId("read-2"), TransactionId("read-3")))
+    coordinator, events, _ = _coordinator(
+        tmp_path,
+        run_budget=budget,
+        recovery_controller=RecoveryController(run_budget=budget),
+        transaction_id_factory=lambda: next(ids),
+    )
+    error = _result("unable to read file", is_error=True)
+    calls = 0
+
+    async def execute() -> ToolExecutionOutcome:
+        nonlocal calls
+        calls += 1
+        return ToolExecutionOutcome(result=error)
+
+    try:
+        for _ in range(2):
+            outcome = await coordinator.coordinate(_request(tool_name), execute)
+            assert outcome.result == error
+        assert budget.snapshot.recovery_attempts == 0
+        assert budget.snapshot.tool_calls == 2
+        outcome = await coordinator.coordinate(_request(tool_name), execute)
+        assert outcome.result.is_error
+        assert calls == 2
+        assert not any(isinstance(event, ToolCheckpointed) for event in _events(events))
+    finally:
+        events.close()
 
 
 def test_effect_classifier_uses_explicit_first_phase_rules() -> None:
@@ -477,22 +550,32 @@ async def test_effect_classifier_failure_is_denied_fail_closed(
 
 
 @pytest.mark.asyncio
-async def test_repeated_write_failure_rolls_back_and_returns_handoff(tmp_path: Path) -> None:
+@pytest.mark.parametrize("changing_traceback", [False, True])
+async def test_repeated_write_failure_rolls_back_and_returns_handoff(
+    tmp_path: Path, changing_traceback: bool
+) -> None:
     transaction_ids = iter((TransactionId("transaction-1"), TransactionId("transaction-2")))
     restored: list[str] = []
+    released: list[str] = []
     run_events = SQLiteRunEventStore(tmp_path / "events.sqlite3")
     run_events.append(RunStarted(run_id=RUN_ID, profile="full"))
     coordinator, event_store, _ = _coordinator(
         tmp_path,
         checkpoint_creator=lambda request: f"checkpoint-{request.tool_call_id}",
         checkpoint_restorer=lambda checkpoint_id: restored.append(checkpoint_id) or "version-1",
+        checkpoint_releaser=released.append,
         recovery_controller=RecoveryController(),
         run_event_store=run_events,
         transaction_id_factory=lambda: next(transaction_ids),
     )
 
+    line_numbers = iter((45, 91))
+
     async def call_next() -> ToolExecutionOutcome:
-        return ToolExecutionOutcome(result=_result("same assertion failed", is_error=True))
+        message = "same assertion failed"
+        if changing_traceback:
+            message = f'  File "src/main.py", line {next(line_numbers)}, in run\n{message}'
+        return ToolExecutionOutcome(result=_result(message, is_error=True))
 
     await coordinator.coordinate(_request(), call_next)
     second_request = ToolExecutionRequest(
@@ -504,6 +587,7 @@ async def test_repeated_write_failure_rolls_back_and_returns_handoff(tmp_path: P
     outcome = await coordinator.coordinate(second_request, call_next)
 
     assert restored == ["checkpoint-call-1"]
+    assert released == ["checkpoint-call-2", "checkpoint-call-1"]
     assert outcome.result.structured_content is not None
     assert outcome.result.structured_content["status"] == "recovery_handoff"
     assert [
@@ -527,6 +611,127 @@ async def test_repeated_write_failure_rolls_back_and_returns_handoff(tmp_path: P
     ]
     run_events.close()
     event_store.close()
+
+
+@pytest.mark.asyncio
+async def test_successful_write_releases_current_and_retained_failure_checkpoints(
+    tmp_path: Path,
+) -> None:
+    transaction_ids = iter(TransactionId(f"transaction-{index}") for index in range(2))
+    released: list[str] = []
+    coordinator, events, _ = _coordinator(
+        tmp_path,
+        checkpoint_creator=lambda request: f"checkpoint-{request.tool_call_id}",
+        checkpoint_releaser=released.append,
+        recovery_controller=RecoveryController(),
+        transaction_id_factory=lambda: next(transaction_ids),
+    )
+
+    async def fail() -> ToolExecutionOutcome:
+        return ToolExecutionOutcome(result=_result("same assertion failed", is_error=True))
+
+    async def succeed() -> ToolExecutionOutcome:
+        return ToolExecutionOutcome(result=_result("done"))
+
+    try:
+        await coordinator.coordinate(_request(), fail)
+        assert released == []
+        await coordinator.coordinate(
+            ToolExecutionRequest(
+                run_id=RUN_ID,
+                tool_call_id=ToolCallId("call-2"),
+                tool_name="write_text_file",
+                arguments={"path": "notes.txt", "content": "fixed"},
+            ),
+            succeed,
+        )
+        assert released == ["checkpoint-call-2", "checkpoint-call-1"]
+    finally:
+        events.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("successful_tool", ["write_text_file", "read_text_file"])
+async def test_successful_write_ends_failure_episode_but_read_preserves_it(
+    tmp_path: Path, successful_tool: str
+) -> None:
+    transaction_ids = iter(TransactionId(f"transaction-{i}") for i in range(4))
+    restored: list[str] = []
+    coordinator, events, _ = _coordinator(
+        tmp_path,
+        checkpoint_creator=lambda request: f"checkpoint-{request.tool_call_id}",
+        checkpoint_restorer=lambda checkpoint_id: restored.append(checkpoint_id) or "restored",
+        recovery_controller=RecoveryController(),
+        transaction_id_factory=lambda: next(transaction_ids),
+    )
+
+    async def fail() -> ToolExecutionOutcome:
+        return ToolExecutionOutcome(result=_result("same assertion failed", is_error=True))
+
+    async def succeed() -> ToolExecutionOutcome:
+        return ToolExecutionOutcome(result=_result("done"))
+
+    try:
+        await coordinator.coordinate(_request(), fail)
+        await coordinator.coordinate(_request(successful_tool), succeed)
+        later = ToolExecutionRequest(
+            run_id=RUN_ID,
+            tool_call_id=ToolCallId("later"),
+            tool_name="write_text_file",
+            arguments={"path": "notes.txt", "content": "retry"},
+        )
+        outcome = await coordinator.coordinate(later, fail)
+        if successful_tool == "read_text_file":
+            assert restored == ["checkpoint-call-1"]
+            assert outcome.result.structured_content is not None
+            assert outcome.result.structured_content["status"] == "recovery_handoff"
+        else:
+            assert restored == []
+            assert outcome.result.structured_content == {"text": "same assertion failed"}
+            await coordinator.coordinate(later, fail)
+            assert restored == ["checkpoint-later"]
+        assert events.events_for_transaction(TransactionId("transaction-0"))
+    finally:
+        events.close()
+
+
+@pytest.mark.asyncio
+async def test_successful_rollback_starts_new_episode_without_resetting_budget(
+    tmp_path: Path,
+) -> None:
+    transaction_ids = iter(TransactionId(f"transaction-{i}") for i in range(6))
+    restored: list[str] = []
+    budget = RunBudgetTracker(RunBudgetLimits(max_recovery_attempts=2))
+    coordinator, events, _ = _coordinator(
+        tmp_path,
+        checkpoint_creator=lambda request: f"checkpoint-{request.tool_call_id}",
+        checkpoint_restorer=lambda checkpoint_id: restored.append(checkpoint_id) or "restored",
+        recovery_controller=RecoveryController(run_budget=budget),
+        transaction_id_factory=lambda: next(transaction_ids),
+    )
+
+    async def fail() -> ToolExecutionOutcome:
+        return ToolExecutionOutcome(result=_result("same assertion failed", is_error=True))
+
+    try:
+        for i in range(5):
+            request = ToolExecutionRequest(
+                run_id=RUN_ID,
+                tool_call_id=ToolCallId(f"attempt-{i}"),
+                tool_name="write_text_file",
+                arguments={"path": "notes.txt", "content": "retry"},
+            )
+            outcome = await coordinator.coordinate(request, fail)
+            if i % 2 == 0:
+                assert outcome.result.structured_content == {"text": "same assertion failed"}
+            assert len(restored) == (i + 1) // 2
+        assert restored == ["checkpoint-attempt-0", "checkpoint-attempt-2"]
+        assert budget.snapshot.recovery_attempts == 2
+        with pytest.raises(ToolExecutionAbortedError, match="recovery attempts"):
+            await coordinator.coordinate(request, fail)
+        assert len(restored) == 2
+    finally:
+        events.close()
 
 
 @pytest.mark.asyncio

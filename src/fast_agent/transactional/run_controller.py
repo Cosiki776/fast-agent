@@ -58,8 +58,17 @@ class TransactionalCodingRun:
         promote: Callable[[str], PromotionResult] | None = None,
         create_verification_checkpoint: Callable[[], str] | None = None,
         restore_verification_checkpoint: Callable[[str], str] | None = None,
+        release_verification_checkpoint: Callable[[str], None] | None = None,
+        has_candidate: Callable[[], bool] | None = None,
     ) -> None:
-        if (create_verification_checkpoint is None) != (restore_verification_checkpoint is None):
+        checkpoint_callbacks = (
+            create_verification_checkpoint,
+            restore_verification_checkpoint,
+            release_verification_checkpoint,
+        )
+        if any(callback is None for callback in checkpoint_callbacks) and any(
+            callback is not None for callback in checkpoint_callbacks
+        ):
             raise ValueError("Verification checkpoint callbacks must be configured together")
         self.run_id = run_id
         self._run_events = run_events
@@ -72,6 +81,19 @@ class TransactionalCodingRun:
         self._promote = promote
         self._create_verification_checkpoint = create_verification_checkpoint
         self._restore_verification_checkpoint = restore_verification_checkpoint
+        self._release_verification_checkpoint = release_verification_checkpoint
+        self._has_candidate = has_candidate
+
+    def bind_candidate(
+        self,
+        workspace: Path,
+        initial_version: str,
+        verifier: CompletionVerifier | None,
+    ) -> None:
+        """Activate verification only after the deferred candidate has been materialized."""
+        self._workspace = workspace
+        self._initial_workspace_version = initial_version
+        self._verifier = verifier
 
     @property
     def state(self) -> RunState:
@@ -193,6 +215,14 @@ class TransactionalCodingRun:
             return result
 
     async def _verify_completion(self) -> None:
+        if self._has_candidate is not None and not self._has_candidate():
+            self._run_events.append(
+                RunAgentCompleted(
+                    run_id=self.run_id,
+                    workspace_version=self._initial_workspace_version or "",
+                )
+            )
+            return
         if (
             self.state is not RunState.VERIFICATION_BLOCKED
             and self._initial_workspace_version is not None
@@ -225,6 +255,24 @@ class TransactionalCodingRun:
             if self._create_verification_checkpoint is not None
             else None
         )
+        try:
+            await self._complete_verification(candidate_version, verification_checkpoint)
+        finally:
+            if (
+                verification_checkpoint is not None
+                and self._release_verification_checkpoint is not None
+            ):
+                self._release_verification_checkpoint(verification_checkpoint)
+
+    async def _complete_verification(
+        self,
+        candidate_version: str,
+        verification_checkpoint: str | None,
+    ) -> None:
+        assert self._verification_spec is not None
+        assert self._verifier is not None
+        assert self._workspace is not None
+        assert self._workspace_version is not None
         self._run_events.append(
             RunVerificationStarted(
                 run_id=self.run_id,

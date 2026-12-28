@@ -23,7 +23,6 @@ class RecoveryAction(StrEnum):
     """CONTINUE returns control to the Agent; ABORT requires terminating the Run."""
 
     CONTINUE = "continue"
-    RETRY_READ = "retry_read"
     ROLLBACK_REPLAN = "rollback_replan"
     ABORT = "abort"
 
@@ -35,6 +34,7 @@ class RecoveryDecision:
     failure_count: int
     checkpoint_id: str | None = None
     budget_exhausted: bool = False
+    retain_checkpoint: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -66,6 +66,14 @@ class RecoveryController:
         self._failure_counts: dict[str, int] = {}
         self._first_checkpoints: dict[str, str] = {}
 
+    def reset_failures(self) -> tuple[str, ...]:
+        """End the failure episode and return rollback points that can be released."""
+
+        checkpoints = tuple(dict.fromkeys(self._first_checkpoints.values()))
+        self._failure_counts.clear()
+        self._first_checkpoints.clear()
+        return checkpoints
+
     def decide(
         self,
         request: ToolExecutionRequest,
@@ -77,9 +85,6 @@ class RecoveryController:
         count = self._failure_counts.get(failure.signature, 0) + 1
         self._failure_counts[failure.signature] = count
 
-        if checkpoint_id is not None:
-            self._first_checkpoints.setdefault(failure.signature, checkpoint_id)
-
         if failure.kind in {FailureKind.VALIDATION, FailureKind.POLICY_DENIED}:
             return RecoveryDecision(RecoveryAction.CONTINUE, failure, count)
 
@@ -90,21 +95,19 @@ class RecoveryController:
             return RecoveryDecision(RecoveryAction.ABORT, failure, count)
 
         if effect is ToolEffect.READ:
-            if count >= self._repeated_failure_threshold:
-                # Stop suggesting read retries; the Agent may adjust its approach.
-                return RecoveryDecision(RecoveryAction.CONTINUE, failure, count)
-            if not self._start_recovery():
-                return RecoveryDecision(
-                    RecoveryAction.ABORT,
-                    failure,
-                    count,
-                    budget_exhausted=True,
-                )
-            return RecoveryDecision(RecoveryAction.RETRY_READ, failure, count)
+            return RecoveryDecision(RecoveryAction.CONTINUE, failure, count)
+
+        if checkpoint_id is not None:
+            self._first_checkpoints.setdefault(failure.signature, checkpoint_id)
 
         stable_checkpoint = self._first_checkpoints.get(failure.signature)
         if count < self._repeated_failure_threshold:
-            return RecoveryDecision(RecoveryAction.CONTINUE, failure, count)
+            return RecoveryDecision(
+                RecoveryAction.CONTINUE,
+                failure,
+                count,
+                retain_checkpoint=checkpoint_id == stable_checkpoint,
+            )
         if stable_checkpoint is None:
             return RecoveryDecision(RecoveryAction.CONTINUE, failure, count)
         if not self._start_recovery():

@@ -61,6 +61,7 @@ if TYPE_CHECKING:
 type ToolDenialResolver = Callable[[ToolExecutionRequest], str | None]
 type ToolCheckpointCreator = Callable[[ToolExecutionRequest], str]
 type ToolCheckpointRestorer = Callable[[str], str]
+type ToolCheckpointReleaser = Callable[[str], None]
 type TransactionIdFactory = Callable[[], TransactionId]
 
 
@@ -75,6 +76,7 @@ class TransactionCoordinator:
         denial_reason: ToolDenialResolver | None = None,
         checkpoint_creator: ToolCheckpointCreator | None = None,
         checkpoint_restorer: ToolCheckpointRestorer | None = None,
+        checkpoint_releaser: ToolCheckpointReleaser | None = None,
         result_reducer: ToolResultReducer | None = None,
         run_budget: RunBudgetTracker | None = None,
         effect_classifier: ToolEffectClassifier | None = None,
@@ -82,12 +84,14 @@ class TransactionCoordinator:
         recovery_controller: RecoveryController | None = None,
         run_event_store: SQLiteRunEventStore | None = None,
         transaction_id_factory: TransactionIdFactory = new_transaction_id,
+        prepare_execution: Callable[[ToolExecutionRequest, ToolEffect], str | None] | None = None,
     ) -> None:
         self._event_store = event_store
         self._artifact_store = artifact_store
         self._denial_reason = denial_reason
         self._checkpoint_creator = checkpoint_creator
         self._checkpoint_restorer = checkpoint_restorer
+        self._checkpoint_releaser = checkpoint_releaser
         self._result_reducer = result_reducer
         self._run_budget = run_budget
         self._effect_classifier = effect_classifier or LocalCodingEffectClassifier()
@@ -95,6 +99,7 @@ class TransactionCoordinator:
         self._recovery_controller = recovery_controller
         self._run_event_store = run_event_store
         self._transaction_id_factory = transaction_id_factory
+        self._prepare_execution = prepare_execution
 
     async def coordinate(
         self,
@@ -156,6 +161,29 @@ class TransactionCoordinator:
             governed = denial_reason is None
         elif denial_reason is None and effect is ToolEffect.EXTERNAL_UNKNOWN:
             denial_reason = f"tool effect is unknown: {request.tool_name}"
+        if denial_reason is None and self._prepare_execution is not None:
+            try:
+                denial_reason = self._prepare_execution(request, effect)
+            except Exception as exc:
+                reason = f"workspace preparation failed: {exc}"
+                self._event_store.append(
+                    ToolDenied(
+                        run_id=request.run_id,
+                        transaction_id=transaction_id,
+                        tool_call_id=request.tool_call_id,
+                        reason=reason,
+                    )
+                )
+                self._event_store.append(
+                    ToolFailed(
+                        run_id=request.run_id,
+                        transaction_id=transaction_id,
+                        tool_call_id=request.tool_call_id,
+                        reason=reason,
+                    )
+                )
+                self._fail_run(request.run_id, reason)
+                raise ToolExecutionAbortedError(reason) from exc
         if denial_reason is not None:
             self._event_store.append(
                 ToolDenied(
@@ -220,6 +248,7 @@ class TransactionCoordinator:
                     )
                 )
             except Exception as exc:
+                self._release_checkpoints(checkpoint_id)
                 self._record_checkpoint_failure(
                     request=request,
                     transaction_id=transaction_id,
@@ -255,6 +284,12 @@ class TransactionCoordinator:
                 )
             )
             self._fail_run(request.run_id, f"tool outcome uncertain: {exc}")
+            retained = (
+                self._recovery_controller.reset_failures()
+                if self._recovery_controller is not None
+                else ()
+            )
+            self._release_checkpoints(checkpoint_id, *retained)
             raise
         except Exception as exc:
             error_type = type(exc).__name__
@@ -276,6 +311,7 @@ class TransactionCoordinator:
                     reason="tool execution raised an exception",
                 )
             )
+            self._release_checkpoints(checkpoint_id)
             return ToolExecutionOutcome(
                 result=_execution_failed_result(error_type=error_type, message=message)
             )
@@ -346,6 +382,11 @@ class TransactionCoordinator:
                     tool_call_id=request.tool_call_id,
                 )
             )
+        if effect is ToolEffect.WORKSPACE_WRITE and self._recovery_controller is not None:
+            retained = self._recovery_controller.reset_failures()
+            self._release_checkpoints(checkpoint_id, *retained)
+        else:
+            self._release_checkpoints(checkpoint_id)
         return ToolExecutionOutcome(result=reduced_result)
 
     async def __call__(
@@ -377,27 +418,20 @@ class TransactionCoordinator:
     ) -> CallToolResult:
         controller = self._recovery_controller
         if controller is None:
+            self._release_checkpoints(checkpoint_id)
             return result
         decision = controller.decide(request, effect, failure_result, checkpoint_id)
         if decision.action is RecoveryAction.CONTINUE:
+            if not decision.retain_checkpoint:
+                self._release_checkpoints(checkpoint_id)
             return result
-        if decision.action is RecoveryAction.RETRY_READ:
-            handoff = RecoveryHandoff(
-                workspace_version="unchanged",
-                rolled_back=False,
-                reverted_files=(),
-                failed_hypothesis=decision.failure.summary,
-                evidence=(f"failure observed {decision.failure_count} time(s)",),
-                forbidden_repeat=(),
-                required_next_step="Check the read arguments, then retry once.",
-            )
-            return recovery_handoff_result(result, handoff)
         if decision.action is RecoveryAction.ABORT:
             reason = (
                 "budget exhausted: recovery attempts"
                 if decision.budget_exhausted
                 else f"recovery aborted: {decision.failure.kind.value}: {decision.failure.summary}"
             )
+            self._release_checkpoints(checkpoint_id, *controller.reset_failures())
             self._fail_run(request.run_id, reason)
             raise ToolExecutionAbortedError(reason)
 
@@ -424,6 +458,7 @@ class TransactionCoordinator:
         try:
             workspace_version = restore(restore_checkpoint)
         except Exception as exc:
+            self._release_checkpoints(checkpoint_id, *controller.reset_failures())
             self._fail_run(request.run_id, f"workspace divergence: {exc}")
             raise ToolExecutionAbortedError(f"workspace divergence: {exc}") from exc
         self._event_store.append(
@@ -441,6 +476,7 @@ class TransactionCoordinator:
                     workspace_version=workspace_version,
                 )
             )
+        self._release_checkpoints(checkpoint_id, *controller.reset_failures())
         handoff = RecoveryHandoff(
             workspace_version=workspace_version,
             rolled_back=True,
@@ -451,6 +487,16 @@ class TransactionCoordinator:
             required_next_step="Re-localize the cause before making a different edit.",
         )
         return recovery_handoff_result(result, handoff)
+
+    def _release_checkpoints(self, *checkpoint_ids: str | None) -> None:
+        if self._checkpoint_releaser is None:
+            return
+        for checkpoint_id in dict.fromkeys(item for item in checkpoint_ids if item is not None):
+            try:
+                self._checkpoint_releaser(checkpoint_id)
+            except (KeyError, OSError):
+                # Cleanup failure may retain storage but must not change the tool outcome.
+                continue
 
     def _fail_run(self, run_id: RunId, reason: str) -> None:
         if self._run_event_store is not None:

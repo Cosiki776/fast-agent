@@ -70,6 +70,16 @@ def test_runs_use_distinct_worktrees(tmp_path: Path) -> None:
     assert first.baseline_commit == second.baseline_commit
 
 
+def test_reopen_rejects_a_swapped_git_registration(tmp_path: Path) -> None:
+    repository = _repository(tmp_path)
+    manager = WorktreeManager(repository, tmp_path / "worktrees")
+    first = manager.create(RunId("run-1"))
+    second = manager.create(RunId("run-2"))
+    (first.worktree_path / ".git").write_bytes((second.worktree_path / ".git").read_bytes())
+    with pytest.raises(WorkspaceError, match="registration"):
+        manager.load(first.run_id, baseline=first.baseline_commit)
+
+
 def test_cleanup_rejects_a_path_outside_the_managed_root(tmp_path: Path) -> None:
     repository = _repository(tmp_path)
     manager = WorktreeManager(repository, tmp_path / "worktrees")

@@ -602,6 +602,33 @@ def test_initial_harness_session_id_uses_explicit_resume_session(tmp_path: Path)
     assert initial_harness_session_id(request) == "2607032031-AiS7lt"
 
 
+@pytest.mark.asyncio
+async def test_transactional_resume_refuses_missing_session_or_broken_history(
+    tmp_path: Path,
+) -> None:
+    from fast_agent.session import SessionManager
+
+    request = _make_request(result_file=None, message=None)
+    request.home = tmp_path
+    request.resume = "interrupted"
+    request.transactional_restart = True
+    with pytest.raises(EnvironmentStartupError, match="missing or invalid"):
+        initial_harness_session_id(request)
+
+    manager = SessionManager(home_override=tmp_path)
+    session = manager.create_session_with_id(request.resume)
+    manager.close()
+    app = _DummyAgentApp(["agent"])
+    app._session_restore_result = ResumeSessionAgentsResult(
+        session=session,
+        loaded={},
+        missing_agents=[],
+        warnings=[SessionHydrationWarning(code="history-load-failed", message="Invalid JSON")],
+    )
+    with pytest.raises(EnvironmentStartupError, match="Invalid JSON"):
+        await _resume_session_if_requested(app, request)
+
+
 def test_initial_harness_session_id_preserves_concurrent_empty_session(tmp_path: Path) -> None:
     from fast_agent.session import SessionManager
 

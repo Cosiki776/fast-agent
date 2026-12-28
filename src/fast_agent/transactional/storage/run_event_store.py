@@ -134,6 +134,8 @@ def _payload(event: RunEvent) -> dict[str, object]:
             "reason": event.reason,
             "patch_artifact_id": event.patch_artifact_id,
         }
+    if isinstance(event, RunSuspended) and event.reviewed_through is not None:
+        return {"reason": event.reason, "reviewed_through": event.reviewed_through}
     return {"reason": event.reason}
 
 
@@ -197,7 +199,13 @@ def _stored_event(row: sqlite3.Row) -> StoredRunEvent:
             patch_artifact_id=_required_string(payload, "patch_artifact_id"),
         )
     elif kind is RunEventKind.SUSPENDED:
-        event = RunSuspended(**fields, reason=_required_string(payload, "reason"))
+        event = RunSuspended(
+            **fields,
+            reason=_required_string(payload, "reason"),
+            reviewed_through=_required_int(payload, "reviewed_through")
+            if "reviewed_through" in payload
+            else None,
+        )
     elif kind is RunEventKind.RESUMED:
         event = RunResumed(**fields, reason=_required_string(payload, "reason"))
     elif kind is RunEventKind.ABANDONED:

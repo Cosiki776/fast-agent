@@ -8,7 +8,6 @@ import sys
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from contextlib import contextmanager, suppress
 from dataclasses import dataclass
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypeAlias, TypeVar
 
 from mcp_types import PromptMessage
@@ -18,7 +17,7 @@ from fast_agent.core.agent_instance_factory import (
     AgentInstanceFactory,
     CallableAgentInstanceFactory,
 )
-from fast_agent.core.exceptions import PromptExitError
+from fast_agent.core.exceptions import EnvironmentStartupError, PromptExitError
 from fast_agent.core.harness_persistence import (
     CallbackHarnessSessionPersistence,
     FileHarnessSessionPersistence,
@@ -37,6 +36,7 @@ from fast_agent.types import (
 )
 
 if TYPE_CHECKING:
+    from pathlib import Path
     from types import TracebackType
 
     from fast_agent.a2a.task_api import A2ATaskHandle
@@ -53,6 +53,8 @@ if TYPE_CHECKING:
     from fast_agent.tools.local_shell_executor import LocalEnvironment
     from fast_agent.transactional.assembly import TransactionalRuntime
     from fast_agent.transactional.checkpoint.worktree import WorktreeManager
+    from fast_agent.transactional.events import ToolProposed
+    from fast_agent.transactional.restart import RestartJournal
 
 ModelT = TypeVar("ModelT", bound=BaseModel)
 ResultT = TypeVar("ResultT")
@@ -125,11 +127,12 @@ class HarnessSession:
         request_params: RequestParams | None = None,
     ) -> str:
         """Send a message and return assistant text."""
+        from fast_agent.commands.shared_command_intents import CHECKPOINT_COMMANDS
         from fast_agent.commands.verification_retry import parse_verification_retry
 
         if isinstance(message, str):
             parts = message.strip().split(maxsplit=1)
-            if parts and parts[0] in {"/tx-checkpoints", "/tx-diff", "/tx-rewind"}:
+            if parts and parts[0] in CHECKPOINT_COMMANDS:
                 args = message.split()
                 expected = 1 if parts[0] == "/tx-checkpoints" else 2
                 if len(args) != expected:
@@ -142,9 +145,7 @@ class HarnessSession:
                     raise ValueError("Usage: /tx-force-apply")
                 return await self._continue_candidate(
                     force=parts[0] == "/tx-force-apply",
-                    message=parts[1]
-                    if len(parts) == 2
-                    else "Continue repairing the retained candidate.",
+                    message=parts[1] if len(parts) == 2 else "",
                     agent_name=agent_name,
                     request_params=request_params,
                 )
@@ -166,27 +167,71 @@ class HarnessSession:
                 + message
             )
         try:
-
-            async def execute() -> str:
-                result = await agent.send(message, request_params)
-                await self._finish_agent_call(agent)
-                return result
-
-            async def retry(evidence: str) -> str:
-                result = await agent.send(evidence, request_params)
-                await self._finish_agent_call(agent)
-                return result
-
-            return await self._call_agent_once(execute, retry)
+            return await self._send_turn(agent, message, request_params)
         finally:
             await self._end_operation("send")
 
+    async def _send_turn(
+        self, agent: AgentProtocol, message: MessageParam, request_params: RequestParams | None
+    ) -> str:
+        async def execute(prompt: MessageParam = message) -> str:
+            result = await agent.send(prompt, request_params)
+            await self._finish_agent_call(agent)
+            return result
+
+        runtime = self.transactional_runtime
+        journal = runtime.restart if runtime else None
+        if runtime is None or journal is None:
+            return await self._call_agent_once(execute, execute)
+        task = message.all_text() if isinstance(message, PromptMessageExtended) else message
+        if not isinstance(task, str) or not task.strip():
+            return await self._call_agent_once(execute, execute)
+        journal.begin(runtime, agent.name, journal.saved.task if journal.saved else task)
+        try:
+            return await self._call_agent_once(execute, execute)
+        finally:
+            journal.finish()
+
+    async def resume_interrupted(
+        self,
+        *,
+        agent_name: str | None = None,
+        confirm_review: Callable[[str], Awaitable[bool]] | None = None,
+    ) -> str | None:
+        """Continue a crash-interrupted CLI turn once, after session hydration."""
+        from fast_agent.transactional.run_events import RunState
+
+        runtime = self.transactional_runtime
+        if runtime is None or runtime.restart is None or runtime.restart.saved is None:
+            return None
+        saved = runtime.restart.saved
+        if agent_name is not None and agent_name != saved.agent:
+            raise EnvironmentStartupError(f"Interrupted task requires agent '{saved.agent}'")
+        if runtime.controller and runtime.controller.state in {
+            RunState.PROMOTED,
+            RunState.ABANDONED,
+        }:
+            runtime.restart.finish()
+            return None
+        runtime.restart.confirm_review = confirm_review
+        return await self._continue_candidate(
+            force=False,
+            message=saved.task,
+            agent_name=saved.agent,
+            request_params=None,
+            automatic=True,
+        )
+
     async def _checkpoint_command(
-        self, command: str, checkpoint_id: str | None, agent_name: str | None
+        self,
+        command: str,
+        checkpoint_id: str | None,
+        agent_name: str | None,
     ) -> str:
         from fast_agent.agents.llm_decorator import LlmDecorator
         from fast_agent.agents.mcp_agent import McpAgent
         from fast_agent.mcp.prompt import Prompt
+        from fast_agent.transactional.recovery.interruption import acknowledge_review
         from fast_agent.transactional.run_events import RunState
 
         await self._begin_operation("checkpoint", agent_name)
@@ -211,15 +256,18 @@ class HarnessSession:
                 RunState.ABANDONED,
             }:
                 raise ValueError("Cannot rewind an applied or abandoned task; start a new task")
+            if command == "/tx-diff":
+                assert workspace.checkpoint_manager is not None
+                return workspace.checkpoint_manager.diff(checkpoint)
+            if runtime.restart and runtime.restart.pending:
+                await acknowledge_review(
+                    runtime, f"Overwrite Worktree files with checkpoint {checkpoint_id}"
+                )
             runtime.controller.require_stopped_tools()
             for current in self._record.instance.agents.values():
                 if isinstance(current, McpAgent) and current.shell_runtime is not None:
                     await current.shell_runtime.require_idle_workspace()
-                    if command == "/tx-rewind":
-                        await current.shell_runtime.close()
-            if command == "/tx-diff":
-                assert workspace.checkpoint_manager is not None
-                return workspace.checkpoint_manager.diff(checkpoint)
+                    await current.shell_runtime.close()
             # Record the context invalidation before restoring, including partial restore failures.
             notice = Prompt.user(
                 f"[User requested rewind to checkpoint {checkpoint_id}. Previous tool results "
@@ -242,40 +290,126 @@ class HarnessSession:
         message: str,
         agent_name: str | None,
         request_params: RequestParams | None,
+        automatic: bool = False,
     ) -> str:
         from fast_agent.agents.mcp_agent import McpAgent
+        from fast_agent.transactional.recovery.interruption import (
+            acknowledge_review,
+            inspect_interruption,
+            reconcile_restart,
+            suspend_for_review,
+        )
 
         agent = await self._begin_operation("continue_candidate", agent_name)
         try:
             runtime = self._record.transactional_runtime
             if runtime is None or runtime.controller is None or runtime.workspace_state is None:
                 raise ValueError("This session has no transactional candidate")
-            if runtime.worktree is None:
+            saved = runtime.restart.saved if runtime.restart else None
+            if saved is not None and agent.name != saved.agent:
+                raise ValueError(f"Interrupted task requires agent '{saved.agent}'")
+            if saved is not None and force:
+                raise RuntimeError(
+                    "Cannot use /tx-force-apply before resolving the interrupted task"
+                )
+            if runtime.worktree is None and not automatic and saved is None:
                 raise ValueError("This session has no candidate Worktree")
-            runtime.controller.require_stopped_tools()
             for current in self._record.instance.agents.values():
                 if isinstance(current, McpAgent) and current.shell_runtime is not None:
-                    await current.shell_runtime.require_idle_workspace()
+                    try:
+                        await current.shell_runtime.require_idle_workspace()
+                    except RuntimeError as exc:
+                        if automatic and saved:
+                            return suspend_for_review(runtime, str(exc))
+                        raise
                     await current.shell_runtime.close()
+            if saved is not None:
+                if automatic:
+                    inspection = inspect_interruption(runtime)
+                    # Close any unanswered batch before a retry, review or the next model turn.
+                    if isinstance(agent, McpAgent) and agent.message_history:
+                        recovered = inspection.missing_results(agent.message_history[-1])
+                        if recovered is not None:
+                            agent.load_message_history([*agent.message_history, recovered])
+                            await self._save_persisted_history(agent)
+                    try:
+                        note, retry = reconcile_restart(runtime, inspection)
+                        if retry is not None:
+                            await self._retry_interrupted_read(runtime, agent, retry)
+                    except (ValueError, RuntimeError, OSError) as exc:
+                        return suspend_for_review(runtime, str(exc))
+                    message = inspection.handoff(saved.task, note)
+                else:
+                    inspection = await acknowledge_review(runtime, "Resume the interrupted task")
+                    if message:
+                        # Persist new user constraints before RunResumed, without accumulating
+                        # generated recovery prompts on repeated crashes.
+                        assert runtime.restart is not None
+                        runtime.restart.begin(
+                            runtime, saved.agent, saved.task + "\nOperator instruction: " + message
+                        )
+                        saved = runtime.restart.saved
+                        assert saved is not None
+                    message = inspection.handoff(
+                        saved.task,
+                        "The operator reviewed the interruption. Verify any external effects before retrying.",
+                    )
+            runtime.controller.require_stopped_tools()
             if force:
                 runtime.controller.force_apply(runtime.workspace_state.promoter().force_apply)
                 return "Candidate applied to the source workspace, replacing concurrent changes."
-            runtime.controller.resume()
+            runtime.controller.resume(automatic=automatic)
             runtime.coordinator.reset_recovery()
-
-            async def execute() -> str:
-                result = await agent.send(message, request_params)
-                await self._finish_agent_call(agent)
-                return result
-
-            async def retry(evidence: str) -> str:
-                result = await agent.send(evidence, request_params)
-                await self._finish_agent_call(agent)
-                return result
-
-            return await self._call_agent_once(execute, retry)
+            return await self._send_turn(
+                agent, message or "Continue repairing the retained candidate.", request_params
+            )
         finally:
             await self._end_operation("continue_candidate")
+
+    async def _retry_interrupted_read(
+        self, runtime: TransactionalRuntime, agent: AgentProtocol, original: ToolProposed
+    ) -> None:
+        """Run one new local transaction, preserving the output as a tool result."""
+        from uuid import uuid4
+
+        from mcp.types import CallToolRequest, CallToolRequestParams
+
+        from fast_agent.agents.mcp_agent import McpAgent
+        from fast_agent.mcp.prompt import Prompt
+        from fast_agent.transactional.execution import (
+            ToolExecutionRequest,
+            execute_with_interceptor,
+        )
+        from fast_agent.transactional.models import ToolCallId
+        from fast_agent.transactional.run_events import RunState
+        from fast_agent.types.llm_stop_reason import LlmStopReason
+
+        if not isinstance(agent, McpAgent):
+            raise ValueError("The original local Shell agent is unavailable")
+        shell = agent.shell_runtime
+        name, args = original.tool_name, original.arguments
+        if shell is None or not shell.owns_tool(name):
+            raise ValueError("The original local Shell tool is unavailable")
+        call_id = ToolCallId(f"restart-read-{uuid4().hex}")
+        outcome = await execute_with_interceptor(
+            ToolExecutionRequest(runtime.run_id, call_id, name, args),
+            lambda: shell.call_tool(name, args, call_id),
+            runtime.coordinator,
+        )
+        if runtime.controller and runtime.controller.state is RunState.FAILED:
+            raise RuntimeError("Interrupted read could not be retried within the remaining budget")
+        request = Prompt.assistant(
+            "Retry interrupted read",
+            stop_reason=LlmStopReason.TOOL_USE,
+            tool_calls={
+                call_id: CallToolRequest(
+                    method="tools/call", params=CallToolRequestParams(name=name, arguments=args)
+                )
+            },
+        )
+        result = PromptMessageExtended(role="user", tool_results={call_id: outcome.result})
+        agent.load_message_history([*agent.message_history, request, result])
+        await self._save_persisted_history(agent)
 
     async def retry_verification(
         self,
@@ -750,7 +884,9 @@ class HarnessSessions:
 
         if isinstance(persistence_handle, Session):
             manager = persistence_handle.manager
-            persistence_handle.delete_if_empty()
+            runtime = record.transactional_runtime
+            if runtime is None or runtime.restart is None or not runtime.restart.pending:
+                persistence_handle.delete_if_empty()
             if manager is not None:
                 manager.release_session(persistence_handle.info.name)
 
@@ -787,6 +923,7 @@ class AgentHarness:
             int, tuple[TransactionalRuntime, WorktreeManager | None]
         ] = {}
         self._transactional_permission_handler: ToolPermissionHandler | None = None
+        self._transactional_restart = False
 
     @property
     def sessions(self) -> HarnessSessions:
@@ -958,6 +1095,10 @@ class AgentHarness:
             raise RuntimeError("Transactional sessions already exist for this harness")
         self._transactional_permission_handler = handler
 
+    def enable_transactional_restart(self) -> None:
+        """Enable crash recovery for persisted interactive CLI sessions."""
+        self._transactional_restart = True
+
     @contextmanager
     def request_context(
         self,
@@ -1123,8 +1264,37 @@ class AgentHarness:
         session_id: str,
         agent_name: str | None,
     ) -> AgentInstance:
-        del session_id, agent_name
-        resources = self._create_transactional_resources()
+        from fast_agent.transactional.restart import RestartJournal
+        from fast_agent.transactional.settings import TransactionalProfile
+
+        settings = self._fast_agent.context.config
+        journal = None
+        if (
+            self._transactional_restart
+            and settings is not None
+            and settings.session_history
+            and settings.transactional.profile is TransactionalProfile.FULL
+        ):
+            try:
+                journal = RestartJournal(
+                    settings,
+                    self._fast_agent.workspace_root,
+                    session_id,
+                    environment_name(self.environment),
+                )
+            except (OSError, ValueError) as exc:
+                raise EnvironmentStartupError(f"Cannot open session {session_id}: {exc}") from exc
+        try:
+            resources = self._create_transactional_resources(journal=journal)
+        except BaseException as exc:
+            if journal is not None:
+                journal.close()
+                if journal.pending and isinstance(exc, Exception):
+                    raise EnvironmentStartupError(
+                        f"Cannot restore interrupted session {session_id}: {exc}",
+                        f"Recovery record retained at {journal.path}",
+                    ) from exc
+            raise
         if resources is None:
             return await self._create_instance()
         runtime, worktree_manager = resources
@@ -1133,7 +1303,11 @@ class AgentHarness:
             self._bind_deferred_workspace(instance, runtime)
         except Exception:
             runtime.close()
-            if worktree_manager is not None and runtime.worktree is not None:
+            if (
+                worktree_manager is not None
+                and runtime.worktree is not None
+                and not (journal and journal.pending)
+            ):
                 worktree_manager.cleanup(runtime.worktree)
             raise
         self._transactional_resources[id(instance)] = resources
@@ -1142,6 +1316,8 @@ class AgentHarness:
     def _create_transactional_resources(
         self,
         previous: TransactionalRuntime | None = None,
+        *,
+        journal: RestartJournal | None = None,
     ) -> tuple[TransactionalRuntime, WorktreeManager | None] | None:
         settings = self._fast_agent.context.config
         if settings is None:
@@ -1149,24 +1325,24 @@ class AgentHarness:
 
         from dataclasses import replace
 
-        from fast_agent.paths import resolve_home_paths
         from fast_agent.transactional.assembly import TransactionalRuntimeAssembler
         from fast_agent.transactional.checkpoint._git import git
-        from fast_agent.transactional.checkpoint.snapshot import WorkspaceSnapshotManager
+        from fast_agent.transactional.checkpoint.snapshot import (
+            SnapshotId,
+            WorkspaceSnapshotManager,
+        )
         from fast_agent.transactional.checkpoint.worktree import WorktreeManager
-        from fast_agent.transactional.models import new_run_id
+        from fast_agent.transactional.models import RunId, new_run_id
+        from fast_agent.transactional.restart import runtime_directory
         from fast_agent.transactional.settings import TransactionalProfile
 
         transactional = settings.transactional
         if transactional.profile is TransactionalProfile.BASELINE:
             return None
 
-        runtime_root = (
-            Path(transactional.runtime_root).expanduser().resolve()
-            if transactional.runtime_root is not None
-            else resolve_home_paths(settings).root / "transactional"
-        )
-        run_id = new_run_id()
+        runtime_root = runtime_directory(settings)
+        saved = journal.saved if journal else None
+        run_id = RunId(saved.run_id) if saved else new_run_id()
         worktree_manager: WorktreeManager | None = None
         worktree = None
         snapshot_manager = None
@@ -1181,7 +1357,13 @@ class AgentHarness:
                 runtime_root / "worktrees",
             )
             self._bind_environment_to_source_workspace()
-            if previous is not None and previous.worktree is not None:
+            if saved is not None and saved.snapshot_id is not None:
+                assert saved.worktree_run_id is not None
+                snapshot = snapshot_manager.load(SnapshotId(saved.snapshot_id))
+                worktree = worktree_manager.load(
+                    RunId(saved.worktree_run_id), baseline=snapshot.base_commit
+                )
+            elif previous is not None and previous.worktree is not None:
                 snapshot = snapshot_manager.capture()
                 worktree = replace(previous.worktree, baseline_commit=snapshot.base_commit)
                 git(worktree.worktree_path, "reset", "--hard", snapshot.base_commit)
@@ -1197,9 +1379,16 @@ class AgentHarness:
             snapshot=snapshot,
             worktree_manager=worktree_manager,
             verification_environment=self._transactional_verification_environment(),
+            resume=saved is not None,
         )
         if runtime is None:
             raise RuntimeError("Transactional runtime assembly unexpectedly returned baseline")
+        if journal is not None:
+            try:
+                journal.bind(runtime)
+            except BaseException:
+                runtime.close()
+                raise
         return runtime, worktree_manager
 
     def _transactional_verification_environment(self) -> ShellEnvironment | None:
@@ -1215,14 +1404,17 @@ class AgentHarness:
         if isinstance(environment, WorkspaceBindableEnvironment):
             environment.bind_workspace(self._fast_agent.workspace_root, read_only=True)
 
-    @staticmethod
-    def _bind_deferred_workspace(instance: AgentInstance, runtime: TransactionalRuntime) -> None:
+    def _bind_deferred_workspace(
+        self, instance: AgentInstance, runtime: TransactionalRuntime
+    ) -> None:
         from functools import partial
 
         from fast_agent.agents.mcp_agent import McpAgent
 
         if runtime.workspace_state is None:
             return
+        if runtime.worktree is None:
+            self._bind_environment_to_source_workspace()
         for agent in instance.agents.values():
             if isinstance(agent, McpAgent):
                 runtime.workspace_state.on_activate.append(
@@ -1241,6 +1433,12 @@ class AgentHarness:
         previous = record.transactional_runtime
         if previous is None or previous.controller is None:
             return
+        if previous.restart is not None and previous.restart.pending:
+            from fast_agent.transactional.recovery.interruption import acknowledge_review
+
+            await acknowledge_review(
+                previous, "Discard the interrupted task's edits and start from the source workspace"
+            )
         if (
             previous.run_event_store is not None
             and len(previous.run_event_store.events_for_run(previous.run_id)) == 1
@@ -1253,7 +1451,9 @@ class AgentHarness:
                 await agent.shell_runtime.require_idle_workspace()
                 await agent.shell_runtime.close()
         previous.controller.abandon()
-        resources = self._create_transactional_resources(previous)
+        if previous.restart is not None and previous.restart.pending:
+            previous.restart.finish()
+        resources = self._create_transactional_resources(previous, journal=previous.restart)
         if resources is None:
             raise RuntimeError("Cannot disable transactional runtime in an active session")
         runtime, manager = resources
@@ -1276,6 +1476,7 @@ class AgentHarness:
                 manager.cleanup(runtime.worktree)
             record.closed = True
             raise
+        previous.restart = None
         previous.close()
         record.transactional_runtime = runtime
         self._transactional_resources[id(record.instance)] = resources

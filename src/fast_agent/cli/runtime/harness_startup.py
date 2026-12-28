@@ -143,6 +143,9 @@ def initial_harness_session_id(request: AgentRunRequest) -> str:
 
     manager = SessionManager(home_override=request.home)
     resumed_session_id = resolve_harness_resume_session_id(request, manager)
+    if request.transactional_restart and request.resume is not None:
+        if resumed_session_id is None or manager.get_session(resumed_session_id) is None:
+            raise EnvironmentStartupError("Cannot resume: the saved session is missing or invalid.")
     if resumed_session_id is not None:
         return resumed_session_id
     return manager.generate_session_id()
@@ -230,6 +233,8 @@ async def run_harness_cli_flow(
     try:
         async with fast.harness(environment=request.environment) as harness:
             _configure_transactional_cli_approval(harness)
+            if request.transactional_restart:
+                harness.enable_transactional_restart()
             if prepare is not None:
                 prepare()
             app = harness.app()

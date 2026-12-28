@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING
 from mcp.types import CallToolResult, TextContent
 
 from fast_agent.tools.execution_permissions import network_access_scope
+from fast_agent.tools.shell_process_evidence import discard_shell_process, shell_process_scope
 from fast_agent.transactional.context.reducers import (
     ToolResultReducer,
     bounded_fallback_result,
@@ -49,7 +50,9 @@ from fast_agent.transactional.recovery.controller import (
     RecoveryHandoff,
     recovery_handoff_result,
 )
+from fast_agent.transactional.recovery.local_shell import local_write_target
 from fast_agent.transactional.run_events import RunFailed, RunRecovered, RunRecoveryStarted
+from fast_agent.utils.tool_names import SHELL_COMMAND_TOOL_NAMES
 
 if TYPE_CHECKING:
     from fast_agent.transactional.budget import BudgetDimension, RunBudgetTracker
@@ -57,6 +60,7 @@ if TYPE_CHECKING:
     from fast_agent.transactional.storage.artifact_store import FileArtifactStore
     from fast_agent.transactional.storage.event_store import SQLiteEventStore
     from fast_agent.transactional.storage.run_event_store import SQLiteRunEventStore
+    from fast_agent.transactional.workspace import RunWorkspace
 
 type ToolDenialResolver = Callable[[ToolExecutionRequest], str | None]
 type ToolCheckpointCreator = Callable[[ToolExecutionRequest], str]
@@ -102,6 +106,7 @@ class TransactionCoordinator:
         self._run_event_store = run_event_store
         self._transaction_id_factory = transaction_id_factory
         self._prepare_execution = prepare_execution
+        self.restart_workspace: RunWorkspace | None = None
 
     def reset_recovery(self) -> None:
         if self._recovery_controller is not None:
@@ -264,15 +269,31 @@ class TransactionCoordinator:
                 )
                 return ToolExecutionOutcome(result=_checkpoint_failed_result(exc))
 
+        shell_workspace = (
+            self.restart_workspace
+            if request.tool_name in SHELL_COMMAND_TOOL_NAMES and request.server_name is None
+            else None
+        )
+        target = (
+            local_write_target(request.arguments, shell_workspace.path)
+            if shell_workspace and checkpoint_id and not network_access
+            else None
+        )
         self._event_store.append(
             ToolExecutionStarted(
                 run_id=request.run_id,
                 transaction_id=transaction_id,
                 tool_call_id=request.tool_call_id,
+                local_write_target=target,
             )
         )
         try:
-            with network_access_scope(network_access):
+            with (
+                network_access_scope(network_access),
+                shell_process_scope(
+                    shell_workspace.run_root if shell_workspace else None, transaction_id
+                ),
+            ):
                 outcome = await call_next()
         except ToolExecutionUncertainError as exc:
             self._event_store.append(
@@ -339,6 +360,8 @@ class TransactionCoordinator:
             )
         )
 
+        if shell_workspace:
+            discard_shell_process(shell_workspace.run_root, transaction_id)
         reduced_result = result
         if self._result_reducer is not None:
             try:

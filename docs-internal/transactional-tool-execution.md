@@ -45,9 +45,9 @@ avoid creating a Worktree.
   cannot be rewound; this does not undo delivery to the user's workspace.
 
 The current Run retains ten recent tool checkpoints, plus checkpoints pinned by
-automatic recovery. Verification checkpoints are temporary. A new ordinary task
-or session close releases the old history, even when the Worktree itself is kept.
-These commands require an idle session, and diff/rewind require stopped tools.
+automatic recovery. Verification checkpoints are temporary. Starting a new task
+or closing a session releases the old history unless crash review is pending.
+These commands require an idle session. Preview remains available during review.
 When checkpoints are disabled, the commands report that instead of creating one.
 Manual rewind requests and successful restores use existing `RunSuspended` events
 with checkpoint ID and restored version in the reason; no new state is introduced.
@@ -55,8 +55,74 @@ with checkpoint ID and restored version in the reason; no new state is introduce
 Promotion conflicts suspend the Run. Resume, abandonment, and force-apply requests
 are persisted as Run events. Failed or suspended candidates are retained on session
 shutdown. Active processes and unconfirmed tool termination block workspace reset
-and delivery. Session history resume across process restarts does not reconstruct
-these transactional resources.
+and delivery.
+
+### Interrupted interactive Runs
+
+With Full and session history enabled, an interactive CLI turn records restart
+intent before calling the model. An atomic manifest under
+`<runtime_root>/restart/<session-id>.json` identifies the task, Run, source
+baseline, original Worktree owner, Snapshot and budget consumption. The original
+Worktree owner may differ from the current Run after directory reuse. Checkpoint
+labels and CAS references are rebuilt from retained checkpoint manifests.
+Normal returns, handled failures and cancellation clear the restart intent.
+
+On `fast-agent go`, only a single interrupted session in the selected workspace
+and home can be picked automatically. A process lock excludes live owners.
+Explicit `--resume <id>` selects a session; `transactional.auto_resume: false`
+disables implicit selection. Without a pending task, resume only restores history.
+One-shot commands and other transactional profiles do not auto-continue.
+
+Startup reopens the existing event streams and validates the original Snapshot
+and detached checkout without resetting files. Before activation, a Run can
+continue only if the original source fingerprint still matches. A safe restart
+records `RunResumed` and sends the original task with up to eight recent tool
+records. Each includes the tool name, call ID, transaction state and known
+outcome. Local records can include a target path and a short edit description.
+The summary omits raw replacement text, Shell commands and external arguments.
+Recovery uses the remaining budget based on the last persisted usage sample.
+Time offline and usage never reported by a provider cannot be measured.
+The new turn replans and performs the normal verification and promotion checks.
+
+If the last assistant message still has unanswered tool calls, crash recovery
+adds a clearly labelled metadata result for each call before continuing or
+asking for review. It matches the call ID, name and arguments against events
+from that turn. A recorded result retains its error flag even if the transaction
+had not yet committed. Missing or ambiguous evidence leaves the outcome unknown.
+These entries do not recreate the original output or imply that a user cancelled
+the call. Existing tool results and ordinary cancellation handling are unchanged.
+
+For local Linux Shell calls, the executor records the managed session ID, machine
+identity hash, boot ID and PID namespace after launch. An OS reboot on the same
+machine or a confirmed empty managed session establishes termination. Missing
+evidence, a different machine or an unverifiable session requires operator review.
+Programs that detach into another session and remote effects require separate checks.
+
+- Only literal foreground reads from a narrow subset of the existing READ policy
+  qualify for a single retry. Each retry has a new tool call ID, passes through
+  the coordinator and consumes recovery and tool budgets. Its output enters
+  history as a tool result. Another interrupted retry stops for review.
+- A write is eligible only if execution recorded the same single regular file
+  recognized again on restart. Supported forms include literal echo/printf
+  redirection and simple sed substitutions. The original pre-call checkpoint,
+  unchanged Git index, and all other managed files are checked. A backup
+  checkpoint preserves the pre-restore candidate under ordinary retention rules.
+  Recovery restores only the target, validates the version and requests replanning.
+  These rules assume trusted local shell startup and executable resolution.
+- Ambiguous Shell calls, external effects, verification, rollback and delivery
+  interruptions enter `SUSPENDED`. Show the retained path and review controls, and
+  do not invoke the model. Missing or inconsistent startup resources still block
+  attachment. An interrupted delivery never authorizes a forced overwrite.
+
+During review, `/tx-checkpoints` and `/tx-diff <id>` remain available without
+confirmation. For unresolved effects, the CLI asks for confirmation before
+`/tx-resume [instruction]`, `/tx-rewind <id>` or an ordinary new request that
+discards the candidate. Declining or having no interactive prompt leaves the task
+suspended. Known active processes block the action even with confirmation.
+The acknowledgement records the last reviewed tool sequence in a Run suspension
+event. Another crash still requires checking subsequent operations. Manual rewind
+stays suspended and permits ordinary `/tx-resume` or a new task. No remote effect
+is automatically replayed.
 
 fast-agent already has a complete tool loop. `ToolRunner.generate_tool_call_response()`
 invokes `before_tool_call` once, passes the complete assistant message to
@@ -185,7 +251,7 @@ The first phase does not:
 - rewrite `ToolRunner`, the agent loop, Provider integration, SessionManager,
   compaction, usage tracking, permission handling, or execution environments;
 - provide transactional governance for arbitrary remote MCP tools;
-- provide automatic cross-process resume or resolve unknown outcomes after a crash;
+- resolve arbitrary external outcomes after a crash;
 - guarantee exactly-once execution for external effects;
 - implement Saga compensation, parallel writes, path-level locking, or multi-agent
   transactions;

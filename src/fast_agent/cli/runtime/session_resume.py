@@ -8,6 +8,7 @@ import typer
 from rich.markup import escape
 
 from fast_agent.cli.constants import RESUME_LATEST_SENTINEL
+from fast_agent.core.exceptions import EnvironmentStartupError
 from fast_agent.session.preview import find_last_assistant_preview_text
 
 if TYPE_CHECKING:
@@ -64,9 +65,23 @@ async def resume_session_if_requested(
     result = agent_app.latest_session_restore_result()
     interactive_notice = request.is_repl
     if not result:
+        if request.transactional_restart:
+            raise EnvironmentStartupError("Cannot resume: session history was not restored.")
         emit_resume_not_found_notice(session_id, interactive_notice, queue_startup_notice)
         return
 
+    if request.transactional_restart:
+        for warning in result.warnings:
+            if warning.code in {
+                "snapshot-load-fallback",
+                "missing-agent",
+                "missing-active-agent",
+                "missing-history-file",
+                "history-load-failed",
+            }:
+                raise EnvironmentStartupError(
+                    f"Cannot resume session {result.session.info.name!r}.", warning.message
+                )
     emit_resume_status_notices(result, interactive_notice, queue_startup_notice)
     emit_resume_history_summary(result, interactive_notice, queue_startup_notice)
 

@@ -37,6 +37,7 @@ from fast_agent.tools.shell_output_spool import (
     open_local_output_spool,
     read_local_output_chunk,
 )
+from fast_agent.tools.shell_process_evidence import record_shell_process
 from fast_agent.tools.transient_artifacts import (
     bounded_temporary_text,
     validate_artifact_name_parts,
@@ -307,6 +308,7 @@ class LocalShellExecutor:
             if plan.output_spool is not None:
                 delete_local_output_spool(plan.output_spool)
             raise
+        record_shell_process(process.pid)
         if plan.output_spool is not None:
             request.output_spool_path = plan.output_spool.directory
         if callbacks is not None:

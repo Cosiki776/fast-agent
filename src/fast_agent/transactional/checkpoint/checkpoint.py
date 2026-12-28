@@ -1,15 +1,16 @@
-from __future__ import annotations
-
 import hashlib
 import json
 import os
 import shutil
+import stat
 from dataclasses import asdict, dataclass
 from difflib import unified_diff
 from enum import StrEnum
 from pathlib import Path
-from typing import TYPE_CHECKING, NewType
+from typing import NewType
 from uuid import uuid4
+
+from pydantic import TypeAdapter
 
 from fast_agent.transactional.checkpoint._git import (
     UnsupportedWorkspaceError,
@@ -20,10 +21,9 @@ from fast_agent.transactional.checkpoint._git import (
     is_within,
     repository_root,
 )
-
-if TYPE_CHECKING:
-    from fast_agent.transactional.checkpoint.worktree import WorktreeMetadata
-    from fast_agent.transactional.models import RunId
+from fast_agent.transactional.checkpoint.snapshot import is_safe_snapshot_path
+from fast_agent.transactional.checkpoint.worktree import WorktreeMetadata
+from fast_agent.transactional.models import RunId
 
 CheckpointId = NewType("CheckpointId", str)
 WorkspaceVersion = NewType("WorkspaceVersion", str)
@@ -56,6 +56,7 @@ class CheckpointMetadata:
     workspace_version: WorkspaceVersion
     index_sha256: str
     files: tuple[WorkspaceFile, ...]
+    label: str | None = None
 
 
 class CheckpointManager:
@@ -63,6 +64,8 @@ class CheckpointManager:
 
     def __init__(self, worktree: WorktreeMetadata, checkpoints_root: Path) -> None:
         self.worktree = worktree
+        if checkpoints_root.is_symlink():
+            raise WorkspaceError("Redirected checkpoint storage")
         self.checkpoints_root = checkpoints_root.resolve()
         self.objects_root = self.checkpoints_root / "objects"
         self._references: dict[CheckpointId, frozenset[str]] = {}
@@ -75,7 +78,7 @@ class CheckpointManager:
         if repository_root(worktree.worktree_path) != worktree.worktree_path.resolve():
             raise WorkspaceError("Checkpoint worktree is not a repository root")
 
-    def create(self) -> CheckpointMetadata:
+    def create(self, *, label: str | None = None) -> CheckpointMetadata:
         files = self._workspace_files()
         workspace_version = _workspace_version(files)
         checkpoint_id = CheckpointId(uuid4().hex)
@@ -108,12 +111,13 @@ class CheckpointManager:
             workspace_version=workspace_version,
             index_sha256=index_sha256,
             files=files,
+            label=label,
         )
         checkpoint_dir.mkdir(parents=True)
         try:
-            (checkpoint_dir / "manifest.json").write_text(
-                json.dumps(asdict(metadata), sort_keys=True, separators=(",", ":")),
-                encoding="utf-8",
+            _write_bytes(
+                checkpoint_dir / "manifest.json",
+                json.dumps(asdict(metadata), sort_keys=True, separators=(",", ":")).encode(),
             )
         except BaseException:
             shutil.rmtree(checkpoint_dir)
@@ -121,6 +125,40 @@ class CheckpointManager:
             raise
         self._references[checkpoint_id] = frozenset(references)
         return metadata
+
+    def load_retained(self) -> list[CheckpointMetadata]:
+        """Rebuild the CAS reference map before any checkpoint can be released."""
+        adapter = TypeAdapter(CheckpointMetadata)
+        retained: list[CheckpointMetadata] = []
+        checked: set[str] = set()
+        for manifest in self.checkpoints_root.glob("*/manifest.json"):
+            if manifest.resolve() != manifest:
+                raise WorkspaceError("Redirected checkpoint manifest")
+            checkpoint = adapter.validate_json(manifest.read_bytes(), strict=True)
+            self._validate_checkpoint(checkpoint)
+            if (
+                checkpoint.checkpoint_id != manifest.parent.name
+                or _workspace_version(checkpoint.files) != checkpoint.workspace_version
+            ):
+                raise WorkspaceError("Checkpoint manifest does not match its ID or version")
+            references = {checkpoint.index_sha256}
+            for entry in checkpoint.files:
+                _workspace_path(self.worktree.worktree_path, entry.path)
+                if ".git" in Path(entry.path).parts:
+                    raise WorkspaceError("Checkpoint cannot modify Git metadata")
+                if entry.exists and entry.symlink_target is None:
+                    if entry.content_sha256 is None:
+                        raise WorkspaceError("Missing checkpoint content digest")
+                    references.add(entry.content_sha256)
+            for digest in references - checked:
+                path = self._object_path(digest)
+                if path.resolve() != path:
+                    raise WorkspaceError("Redirected checkpoint object")
+                self._read_object(digest)
+            checked.update(references)
+            self._references[checkpoint.checkpoint_id] = frozenset(references)
+            retained.append(checkpoint)
+        return sorted(retained, key=lambda checkpoint: checkpoint.label or "")
 
     def restore(self, checkpoint: CheckpointMetadata) -> WorkspaceVersion:
         self._validate_checkpoint(checkpoint)
@@ -159,6 +197,65 @@ class CheckpointManager:
                 f"Restored workspace version {restored} does not match {checkpoint.workspace_version}"
             )
         return restored
+
+    def restore_interrupted_file(
+        self, checkpoint: CheckpointMetadata, relative: str
+    ) -> WorkspaceVersion:
+        """Undo only a known single-file write, leaving the Git index and other files intact."""
+        self._validate_checkpoint(checkpoint)
+        root = self.worktree.worktree_path
+        try:
+            target = _workspace_path(root, relative)
+            if (
+                Path(relative).as_posix() != relative
+                or ".git" in Path(relative).parts
+                or not is_safe_snapshot_path(relative)
+                or target.resolve() != target
+                or not target.parent.is_dir()
+            ):
+                raise WorkspaceError("Unsafe interrupted write path")
+            index = git_path(root, "index")
+            if _content_digest(index.read_bytes()) != checkpoint.index_sha256:
+                raise WorkspaceDivergenceError("Git index changed since checkpoint")
+            if _workspace_version(checkpoint.files) != checkpoint.workspace_version:
+                raise WorkspaceError("Invalid checkpoint version")
+            saved = {entry.path: entry for entry in checkpoint.files}
+            current = {entry.path: entry for entry in self._workspace_files()}
+            before = saved.pop(relative, None)
+            after = current.pop(relative, None)
+            if saved != current:
+                raise WorkspaceDivergenceError("Other workspace files changed since checkpoint")
+            if after is None or not after.exists:
+                if before != after or target.exists() or target.is_symlink():
+                    raise WorkspaceError("Missing or unmanaged interrupted write target")
+                return checkpoint.workspace_version
+
+            info = target.lstat()
+            if (
+                not stat.S_ISREG(info.st_mode)
+                or info.st_nlink != 1
+                or info.st_mode & (stat.S_ISUID | stat.S_ISGID | stat.S_ISVTX)
+                or (before is not None and before.symlink_target is not None)
+                or after.executable != bool(before and before.executable)
+            ):
+                raise WorkspaceError("Unsafe file type or permissions for interrupted write")
+            if before is None or not before.exists:
+                target.unlink()
+            elif before != after:
+                if before.content_sha256 is None:
+                    raise WorkspaceError("Missing checkpoint content digest")
+                content = self._read_object(before.content_sha256)
+                _write_bytes(target, content, mode=stat.S_IMODE(info.st_mode))
+            if (
+                self.current_version() != checkpoint.workspace_version
+                or _content_digest(index.read_bytes()) != checkpoint.index_sha256
+            ):
+                raise WorkspaceDivergenceError("Single-file recovery diverged from checkpoint")
+            return checkpoint.workspace_version
+        except WorkspaceError:
+            raise
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise WorkspaceError(f"Cannot recover interrupted write: {exc}") from exc
 
     def release(self, checkpoint: CheckpointMetadata) -> None:
         """Release one rollback point and any content no longer referenced by another."""
@@ -362,11 +459,19 @@ def _content_digest(content: bytes) -> str:
     return hashlib.sha256(content).hexdigest()
 
 
-def _write_bytes(destination: Path, content: bytes) -> None:
+def _write_bytes(destination: Path, content: bytes, *, mode: int | None = None) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     temporary = destination.with_name(f".{destination.name}.{uuid4().hex}.tmp")
-    temporary.write_bytes(content)
-    os.replace(temporary, destination)
+    if mode is not None:
+        temporary.touch(mode=0o600, exist_ok=False)
+    try:
+        temporary.write_bytes(content)
+        if mode is not None:
+            temporary.chmod(mode)
+        os.replace(temporary, destination)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        raise
 
 
 def _write_workspace_file(destination: Path, content: bytes, *, executable: bool) -> None:

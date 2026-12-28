@@ -133,6 +133,8 @@ class RunFailed(RunEventBase):
 class RunSuspended(RunEventBase):
     kind: ClassVar[RunEventKind] = RunEventKind.SUSPENDED
     reason: str
+    # Only explicit operator reconciliation acknowledges older uncertain outcomes.
+    reviewed_through: int | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -217,7 +219,7 @@ def replay_run(events: list[RunEvent]) -> RunProjection:
         }:
             raise ValueError(f"A {state.value} run cannot accept more events")
         if isinstance(event, RunRecoveryStarted):
-            if state is not RunState.ACTIVE:
+            if state not in {RunState.ACTIVE, RunState.VERIFICATION_FAILED}:
                 raise ValueError("Recovery can only start from an active run")
             state = RunState.RECOVERING
         elif isinstance(event, RunRecovered):

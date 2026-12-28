@@ -55,6 +55,10 @@ class TransactionalSettings(BaseModel):
     mode: Literal["coding"] = "coding"
     runtime_root: str | None = None
     keep_worktree: bool = True
+    auto_resume: bool = Field(
+        default=True,
+        description="Continue an interrupted Full task on interactive CLI startup.",
+    )
     checkpoint_enabled: bool = Field(
         default=True,
         description="Create rollback checkpoints before workspace writes and completion verification.",

@@ -75,7 +75,7 @@ from .model_bootstrap import (
     system_default_reference_is_missing as _system_default_reference_is_missing,
 )
 from .one_shot import run_one_shot_payload as _run_one_shot_payload
-from .request_builders import resolve_default_instruction
+from .request_builders import is_multi_model, resolve_default_instruction
 from .session_resume import (
     find_last_assistant_text as _find_last_assistant_text,
 )
@@ -815,9 +815,30 @@ async def _run_interactive_with_interrupt_recovery(
 ) -> None:
     ctrl_c_exit_window_seconds = 2.0
     ctrl_c_deadline: float | None = None
+    resume_pending = request.transactional_restart and request.resume is not None
 
     while True:
         try:
+            if resume_pending and harness_session is not None:
+                from fast_agent.cli.runtime.tool_approval import confirm_interrupted_action
+
+                resume_pending = False
+                runtime = harness_session.transactional_runtime
+                if runtime is not None and runtime.restart is not None and runtime.restart.pending:
+                    typer.echo(
+                        f"Resuming interrupted task in session {harness_session.id}.", err=True
+                    )
+                try:
+                    reply = await harness_session.resume_interrupted(
+                        agent_name=request.target_agent_name,
+                        confirm_review=confirm_interrupted_action,
+                    )
+                    if reply and runtime and runtime.restart and runtime.restart.awaiting_review:
+                        typer.echo(reply, err=True)
+                    elif reply and request.quiet:
+                        typer.echo(reply)
+                except (RuntimeError, ValueError) as exc:
+                    typer.echo(f"Automatic continuation stopped: {exc}", err=True)
             write_interactive_trace("cli.interactive.enter", agent=request.target_agent_name)
             await agent_app.interactive(
                 agent_name=request.target_agent_name,
@@ -894,7 +915,8 @@ async def _select_startup_model_if_needed(request: AgentRunRequest) -> str | Non
         # resumed model stays active. Surface a distinctive source instead so
         # the startup status notice names session resumption as the source,
         # mirroring the notices shown for other model sources.
-        return "session resumption"
+        if request.model is not None or not request.transactional_restart:
+            return "session resumption"
 
     settings = _load_request_settings(request)
     can_prompt_for_model = _should_prompt_for_model_picker(
@@ -1010,13 +1032,36 @@ def _apply_cli_subagent_overrides(fast: Any, request: AgentRunRequest) -> None:
 def _apply_transactional_request_constraints(request: AgentRunRequest) -> None:
     from fast_agent.transactional.settings import TransactionalProfile
 
-    profile = _load_request_settings(request).transactional.profile
+    settings = _load_request_settings(request)
+    profile = settings.transactional.profile
     if profile is TransactionalProfile.BASELINE:
         return
     if request.no_home:
         raise ValueError(f"transactional profile '{profile.value}' does not support --no-home")
-    if request.resume is not None:
-        raise ValueError("transactional resume is not supported yet")
+    request.transactional_restart = (
+        profile is TransactionalProfile.FULL
+        and request.mode == "interactive"
+        and request.is_repl
+        and settings.session_history
+        and request.model_base_url is None
+        and not is_multi_model(request.model)
+    )
+    if request.resume is not None and not request.transactional_restart:
+        raise ValueError("transactional resume requires an interactive Full session with history")
+    if (
+        request.transactional_restart
+        and settings.transactional.auto_resume
+        and request.resume is None
+    ):
+        from fast_agent.paths import resolve_settings_start_path
+        from fast_agent.transactional.restart import discover_interrupted_session
+
+        if request.home is not None:
+            settings = settings.model_copy(
+                update={"home": str(request.home.expanduser().resolve())}
+            )
+        workspace = request.workspace or resolve_settings_start_path(settings)
+        request.resume = discover_interrupted_session(settings, workspace.expanduser().resolve())
     request.subagents = False
     request.subagent_model = None
 

@@ -308,9 +308,11 @@ def _payload_for_event(event: ToolEvent) -> dict[str, JsonValue]:
         return {"reason": event.reason}
     if isinstance(event, ToolRolledBack):
         return {"checkpoint_id": event.checkpoint_id}
+    if isinstance(event, ToolExecutionStarted):
+        return {"local_write_target": event.local_write_target} if event.local_write_target else {}
     if isinstance(
         event,
-        ToolValidated | ToolAuthorized | ToolExecutionStarted | ToolCommitted,
+        ToolValidated | ToolAuthorized | ToolCommitted,
     ):
         return {}
     raise TypeError(f"Unsupported transactional event type: {type(event).__name__}")
@@ -385,7 +387,12 @@ def _event_from_record(
             message=_payload_str(payload, "message"),
         )
     if kind is ToolEventKind.EXECUTION_STARTED:
-        return ToolExecutionStarted(**_identity_kwargs(identity))
+        return ToolExecutionStarted(
+            **_identity_kwargs(identity),
+            local_write_target=_payload_str(payload, "local_write_target")
+            if "local_write_target" in payload
+            else None,
+        )
     if kind is ToolEventKind.RESULT_RECEIVED:
         return ToolResultReceived(
             **_identity_kwargs(identity), is_error=_payload_bool(payload, "is_error")

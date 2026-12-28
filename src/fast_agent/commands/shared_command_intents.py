@@ -17,6 +17,13 @@ from fast_agent.utils.action_normalization import (
 from fast_agent.utils.commandline import split_commandline, split_posix_like_preserving_backslashes
 from fast_agent.utils.text import strip_to_none
 
+CHECKPOINT_COMMANDS: Final = frozenset({"/tx-checkpoints", "/tx-diff", "/tx-rewind"})
+TRANSACTIONAL_COMMANDS: Final = CHECKPOINT_COMMANDS | {
+    "/tx-verify",
+    "/tx-resume",
+    "/tx-force-apply",
+}
+
 HistoryTurnError = Literal["missing", "invalid"]
 HistoryReviewAction = Literal["detail", "review"]
 HistoryTurnAction = Literal["detail", "review", "rewind"]

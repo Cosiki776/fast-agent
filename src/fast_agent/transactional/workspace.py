@@ -116,14 +116,28 @@ class RunWorkspace:
     def save_checkpoint(self, tool_name: str | None = None) -> str:
         if self.checkpoint_manager is None:
             raise RuntimeError("Cannot checkpoint the user's source workspace")
-        checkpoint = self.checkpoint_manager.create()
+        label = (
+            f"{datetime.now(UTC).isoformat()}  before {tool_name}"
+            if tool_name is not None
+            else None
+        )
+        checkpoint = self.checkpoint_manager.create(label=label)
         key = str(checkpoint.checkpoint_id)
         self.checkpoints[key] = checkpoint
-        if tool_name is not None:
-            self.checkpoint_labels[key] = f"{datetime.now(UTC).isoformat()}  before {tool_name}"
+        if label is not None:
+            self.checkpoint_labels[key] = label
             self._pinned_checkpoints.add(key)
             self._trim_checkpoints()
         return key
+
+    def load_checkpoints(self) -> None:
+        if self.checkpoint_manager is None:
+            return
+        for checkpoint in self.checkpoint_manager.load_retained():
+            key = str(checkpoint.checkpoint_id)
+            self.checkpoints[key] = checkpoint
+            if checkpoint.label is not None:
+                self.checkpoint_labels[key] = checkpoint.label
 
     def require_checkpoint(self, checkpoint_id: str) -> CheckpointMetadata:
         if checkpoint_id not in self.checkpoint_labels:

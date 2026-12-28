@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import math
 import time
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -72,15 +73,8 @@ class RunBudgetTracker:
     ) -> None:
         self._limits = limits
         self._clock = clock
-        self._started_at = clock()
-        self._paused_at: float | None = None
-        self._paused_seconds = 0.0
-        self._tool_calls = 0
-        self._llm_calls = 0
-        self._artifact_output_bytes = 0
-        self._total_tokens = 0
-        self._token_usage_complete = True
-        self._recovery_attempts = 0
+        self._on_change: Callable[[RunBudgetSnapshot], None] | None = None
+        self.reset()
 
     @property
     def limits(self) -> RunBudgetLimits:
@@ -88,7 +82,38 @@ class RunBudgetTracker:
 
     def reset(self) -> None:
         """Start a fresh allowance after explicit user continuation."""
-        self.__init__(self._limits, clock=self._clock)
+        self.restore(RunBudgetSnapshot(0, 0, 0.0, 0, 0, 0))
+        self._notify()
+
+    def restore(self, snapshot: RunBudgetSnapshot) -> None:
+        """Carry consumption across processes without charging time spent offline."""
+        counts = (
+            snapshot.tool_calls,
+            snapshot.llm_calls,
+            snapshot.artifact_output_bytes,
+            snapshot.total_tokens or 0,
+            snapshot.recovery_attempts,
+        )
+        elapsed = snapshot.elapsed_seconds
+        if min(counts) < 0 or not math.isfinite(elapsed) or elapsed < 0:
+            raise ValueError("Invalid saved Run budget")
+        self._started_at = self._clock() - elapsed
+        self._paused_at: float | None = None
+        self._paused_seconds = 0.0
+        self._tool_calls = snapshot.tool_calls
+        self._llm_calls = snapshot.llm_calls
+        self._artifact_output_bytes = snapshot.artifact_output_bytes
+        self._total_tokens = snapshot.total_tokens or 0
+        self._token_usage_complete = snapshot.total_tokens is not None
+        self._recovery_attempts = snapshot.recovery_attempts
+
+    def on_change(self, callback: Callable[[RunBudgetSnapshot], None] | None) -> None:
+        """Publish budget consumption before returning control to the caller."""
+        self._on_change = callback
+
+    def _notify(self) -> None:
+        if self._on_change is not None:
+            self._on_change(self.snapshot)
 
     @property
     def snapshot(self) -> RunBudgetSnapshot:
@@ -108,6 +133,7 @@ class RunBudgetTracker:
     def pause_for_user_input(self) -> None:
         if self._paused_at is None:
             self._paused_at = self._clock()
+            self._notify()
 
     def resume_after_user_input(self) -> None:
         if self._paused_at is not None:
@@ -135,12 +161,14 @@ class RunBudgetTracker:
         if not decision.allowed:
             return decision
         self._tool_calls += 1
+        self._notify()
         return BudgetDecision(allowed=True, warnings=self._warnings(dimensions))
 
     def record_artifact_output(self, byte_count: int) -> tuple[BudgetDimension, ...]:
         if byte_count < 0:
             raise ValueError("artifact output byte count must be non-negative")
         self._artifact_output_bytes += byte_count
+        self._notify()
         return self._warnings((BudgetDimension.ARTIFACT_OUTPUT_BYTES,))
 
     def start_llm_call(self) -> BudgetDecision:
@@ -153,15 +181,18 @@ class RunBudgetTracker:
         if not decision.allowed:
             return decision
         self._llm_calls += 1
+        self._notify()
         return BudgetDecision(allowed=True, warnings=self._warnings(dimensions))
 
     def record_token_usage(self, total_tokens: int | None) -> tuple[BudgetDimension, ...]:
         if total_tokens is None:
             self._token_usage_complete = False
+            self._notify()
             return ()
         if total_tokens < 0:
             raise ValueError("token usage must be non-negative")
         self._total_tokens += total_tokens
+        self._notify()
         return self._warnings((BudgetDimension.TOKENS,))
 
     def start_recovery(self) -> BudgetDecision:
@@ -170,6 +201,7 @@ class RunBudgetTracker:
         if not decision.allowed:
             return decision
         self._recovery_attempts += 1
+        self._notify()
         return BudgetDecision(allowed=True, warnings=self._warnings(dimensions))
 
     def check_wall_time(self) -> BudgetDecision:

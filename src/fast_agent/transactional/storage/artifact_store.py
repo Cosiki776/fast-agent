@@ -102,7 +102,7 @@ class FileArtifactStore:
 
         _store_content(object_path, content, digest)
         if not metadata_path.exists() or self.metadata(artifact_id) != metadata:
-            _atomic_write(metadata_path, _encode_metadata(metadata))
+            atomic_write(metadata_path, _encode_metadata(metadata))
         return metadata
 
     def read(self, artifact_id: ArtifactId) -> bytes:
@@ -158,10 +158,10 @@ def _store_content(path: Path, content: bytes, expected_digest: str) -> None:
                 f"Artifact object '{expected_digest}' contains different bytes"
             )
         return
-    _atomic_write(path, content)
+    atomic_write(path, content)
 
 
-def _atomic_write(path: Path, content: bytes) -> None:
+def atomic_write(path: Path, content: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary_path: Path | None = None
     try:

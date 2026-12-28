@@ -754,6 +754,12 @@ class AgentApp:
 
         async def send_with_error_handling(message, agent_name, *, show_usage: bool) -> str:
             if harness_session is not None:
+                from rich.text import Text
+
+                from fast_agent.commands.shared_command_intents import CHECKPOINT_COMMANDS
+                from fast_agent.transactional.recovery.interruption import ReviewBlockedError
+                from fast_agent.ui.console import rich_print
+
                 try:
                     turn_start_indices = self._capture_turn_start_indices(agent_name)
                     result = await harness_session.send(
@@ -761,12 +767,20 @@ class AgentApp:
                         agent_name=agent_name,
                         request_params=request_params,
                     )
+                    # Local checkpoint commands have no streamed model response.
+                    parts = message.split(maxsplit=1) if isinstance(message, str) else []
+                    if parts and parts[0] in CHECKPOINT_COMMANDS:
+                        rich_print(Text(result.replace("\x1b", "\\x1b")))
+                        return result
                     if show_usage:
                         self.complete_user_turn(agent_name, turn_start_indices)
                     if show_usage and display_usage_enabled():
                         self._show_turn_usage(agent_name, turn_start_indices)
                         await self._show_plugin_post_user_turn(agent_name, turn_start_indices)
                     return result
+                except ReviewBlockedError as exc:
+                    rich_print(Text(str(exc), style="yellow"))
+                    return ""
                 except Exception as e:
                     if isinstance(e, (KeyboardInterrupt, AgentConfigError, ServerConfigError)):
                         raise

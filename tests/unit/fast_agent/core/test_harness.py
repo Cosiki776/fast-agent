@@ -713,7 +713,7 @@ async def test_transactional_session_wraps_agent_turn_with_run_controller() -> N
             calls.append("after")
             return result
 
-    runtime = cast("Any", SimpleNamespace(controller=Controller()))
+    runtime = cast("Any", SimpleNamespace(controller=Controller(), restart=None))
     sessions = HarnessSessions(
         create_instance=factory.create,
         dispose_instance=factory.dispose,

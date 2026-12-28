@@ -97,6 +97,64 @@ def test_checkpoint_history_retains_pinned_points_and_releases_on_close(tmp_path
     assert not list(workspace.run_root.joinpath("checkpoints").rglob("manifest.json"))
 
 
+def test_resume_preserves_reused_worktree_original_baseline_and_checkpoint_history(
+    tmp_path: Path,
+) -> None:
+    repository = _repository(tmp_path)
+    source = repository / "tracked.txt"
+    source.write_text("uncommitted")
+    snapshots = WorkspaceSnapshotManager(repository, tmp_path / "snapshots")
+    trees = WorktreeManager(repository, tmp_path / "worktrees")
+    snapshot = snapshots.capture()
+    tree = trees.create(RunId("first-run"), baseline=snapshot.base_commit)
+    snapshots.materialize(snapshot, tree)
+    assembler = TransactionalRuntimeAssembler(
+        TransactionalSettings(profile=TransactionalProfile.FULL), tmp_path / "runtime"
+    )
+    original = assembler.assemble(
+        run_id=RunId("next-run"),
+        worktree=tree,
+        snapshot=snapshot,
+        snapshot_manager=snapshots,
+    )
+    assert original is not None and original.workspace_state is not None
+    assert original.run_event_store is not None
+    before = original.workspace_state
+    first = before.save_checkpoint("edit_file")
+    second = before.save_checkpoint("write_text_file")
+    candidate = tree.worktree_path / "tracked.txt"
+    candidate.write_text("partial agent change")
+    original.event_store.close()
+    original.run_event_store.close()
+    source.write_text("concurrent user edit")
+
+    baseline = snapshots.load(snapshot.snapshot_id)
+    resumed = assembler.assemble(
+        run_id=original.run_id,
+        worktree=trees.load(tree.run_id, baseline=baseline.base_commit),
+        snapshot=baseline,
+        snapshot_manager=snapshots,
+        resume=True,
+    )
+    assert resumed is not None and resumed.workspace_state is not None
+    assert resumed.run_event_store is not None
+    try:
+        workspace = resumed.workspace_state
+        assert resumed.run_event_store.replay(original.run_id).event_count == 1
+        assert candidate.read_text() == "partial agent change"
+        assert workspace.checkpoint_labels == before.checkpoint_labels
+        with pytest.raises(WorkspaceChangedError):
+            workspace.promoter().promote(workspace.version())
+        for _ in range(9):
+            workspace.release_checkpoint(workspace.save_checkpoint("edit_file"))
+        assert first not in workspace.checkpoints
+        workspace.restore_checkpoint(second)
+        assert candidate.read_text() == "uncommitted"
+        assert source.read_text() == "concurrent user edit"
+    finally:
+        resumed.close()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("enabled", [False, True])
 async def test_checkpoint_switch_controls_recovery_and_budget(

@@ -713,37 +713,37 @@ async def _create_basic_agent(
 
 def _apply_transactional_budget_hooks(agent: LlmAgent, budget: "RunBudgetTracker") -> None:
     from fast_agent.agents.tool_runner import ToolRunnerHooks
+    from fast_agent.llm.usage_tracking import summarize_usage
     from fast_agent.transactional.run_controller import TransactionalRunTerminatedError
 
     existing = agent.transactional_base_hooks
     if existing is None:
         existing = agent.tool_runner_hooks or ToolRunnerHooks()
         agent.transactional_base_hooks = existing
-    last_total = (
-        agent.usage_accumulator.summary.total if agent.usage_accumulator is not None else None
-    )
+    usage_start: int | None = None
 
     async def before_llm_call(runner: Any, messages: Any) -> None:
+        nonlocal usage_start
         decision = budget.start_llm_call()
         if not decision.allowed:
             exhausted = ", ".join(item.value for item in decision.exhausted)
             raise TransactionalRunTerminatedError(f"LLM budget exhausted: {exhausted}")
         if existing.before_llm_call is not None:
             await existing.before_llm_call(runner, messages)
+        accumulator = agent.usage_accumulator
+        usage_start = len(accumulator.turns) if accumulator is not None else 0
 
     async def after_llm_call(runner: Any, message: Any) -> None:
-        nonlocal last_total
+        nonlocal usage_start
         try:
             if existing.after_llm_call is not None:
                 await existing.after_llm_call(runner, message)
         finally:
-            accumulator = agent.usage_accumulator
-            current_total = accumulator.summary.total if accumulator is not None else None
-            if current_total is None or last_total is None:
-                budget.record_token_usage(None)
-            else:
-                budget.record_token_usage(max(0, current_total - last_total))
-            last_total = current_total
+            if usage_start is not None:
+                accumulator = agent.usage_accumulator
+                attempts = accumulator.turns[usage_start:] if accumulator is not None else []
+                usage_start = None
+                budget.record_token_usage(summarize_usage(attempts).total)
 
     agent.tool_runner_hooks = ToolRunnerHooks(
         before_llm_call=before_llm_call,

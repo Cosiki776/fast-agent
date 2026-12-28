@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, TypeVar
 
+from fast_agent.tools.shell_process_evidence import discard_shell_process, shell_process_scope
 from fast_agent.transactional.checkpoint.promotion import PromotionRejectedError
 from fast_agent.transactional.run_events import (
     PromotionApplied,
@@ -87,6 +88,7 @@ class TransactionalCodingRun:
         self._restore_verification_checkpoint = restore_verification_checkpoint
         self._release_verification_checkpoint = release_verification_checkpoint
         self._has_candidate = has_candidate
+        self.restart_directory: Path | None = None
 
     def bind_candidate(
         self,
@@ -103,9 +105,11 @@ class TransactionalCodingRun:
     def state(self) -> RunState:
         return self._run_events.replay(self.run_id).state
 
-    def resume(self) -> None:
-        self._run_events.append(RunResumed(run_id=self.run_id, reason="/tx-resume"))
-        self._budget.reset()
+    def resume(self, *, automatic: bool = False) -> None:
+        reason = "automatic crash recovery" if automatic else "/tx-resume"
+        self._run_events.append(RunResumed(run_id=self.run_id, reason=reason))
+        if not automatic:
+            self._budget.reset()
 
     def rewind(self, checkpoint_id: str, restore: Callable[[str], str]) -> str:
         """Invalidate completion before changing files; remain suspended even on failure."""
@@ -123,7 +127,9 @@ class TransactionalCodingRun:
 
     def require_stopped_tools(self) -> None:
         """Unconfirmed process termination requires external reconciliation."""
-        for stored in self._run_events.events_for_run(self.run_id):
+        for stored in reversed(self._run_events.events_for_run(self.run_id)):
+            if isinstance(stored.event, RunSuspended) and stored.event.reviewed_through is not None:
+                return
             if isinstance(stored.event, RunFailed) and any(
                 marker in stored.event.reason
                 for marker in ("uncertain", "termination could not be confirmed")
@@ -337,14 +343,15 @@ class TransactionalCodingRun:
         assert self._verifier is not None
         assert self._workspace is not None
         assert self._workspace_version is not None
-        self._run_events.append(
+        started = self._run_events.append(
             RunVerificationStarted(
                 run_id=self.run_id,
                 command=self._verification_spec.command,
             )
         )
         try:
-            result = await self._verifier.verify(self._verification_spec, self._workspace)
+            with shell_process_scope(self.restart_directory, f"{started.sequence:032x}"):
+                result = await self._verifier.verify(self._verification_spec, self._workspace)
         except VerificationAdmissionError as exc:
             self._run_events.append(RunVerificationBlocked(run_id=self.run_id, reason=str(exc)))
             self._budget.pause_for_user_input()
@@ -354,6 +361,7 @@ class TransactionalCodingRun:
                 "Use /tx-verify <command> in this session; the replacement command "
                 "will be checked by Policy again."
             ) from exc
+        discard_shell_process(self.restart_directory, f"{started.sequence:032x}")
         verified_version = self._workspace_version()
         workspace_changed = verified_version != candidate_version
         workspace_restored = False

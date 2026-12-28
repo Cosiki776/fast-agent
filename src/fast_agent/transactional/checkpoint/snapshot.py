@@ -11,6 +11,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NewType
 from uuid import uuid4
 
+from pydantic import TypeAdapter
+
 from fast_agent.transactional.checkpoint._git import (
     UnsupportedWorkspaceError,
     WorkspaceError,
@@ -126,6 +128,28 @@ class WorkspaceSnapshotManager:
             json.dumps(manifest, sort_keys=True, separators=(",", ":")),
             encoding="utf-8",
         )
+        return snapshot
+
+    def load(self, snapshot_id: SnapshotId) -> WorkspaceSnapshot:
+        """Validate the original baseline independently of the live source files."""
+        directory = self._snapshot_dir(snapshot_id)
+        manifest = directory / "manifest.json"
+        files = directory / "files"
+        if manifest.resolve() != manifest or files.resolve() != files or not files.is_dir():
+            raise WorkspaceError("Missing or redirected snapshot storage")
+        snapshot = TypeAdapter(WorkspaceSnapshot).validate_json(manifest.read_bytes(), strict=True)
+        self._validate_snapshot(snapshot)
+        if (
+            snapshot.snapshot_id != snapshot_id
+            or _content_version(snapshot.files) != snapshot.workspace_version
+        ):
+            raise WorkspaceError("Snapshot manifest does not match its ID or version")
+        for entry in snapshot.files:
+            if ".git" in Path(entry.path).parts or not self._path_filter(entry.path):
+                raise WorkspaceError(f"Unsupported snapshot path: {entry.path}")
+            stored, _ = _capture_file(files, entry.path, entry.kind)
+            if stored != entry:
+                raise WorkspaceError(f"Snapshot content is missing or corrupted: {entry.path}")
         return snapshot
 
     def current_fingerprint(self) -> WorkspaceFingerprint:

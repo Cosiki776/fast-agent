@@ -14,6 +14,7 @@ from fast_agent.commands.mcp_command_intents import (
 from fast_agent.commands.option_parsing import first_shell_token_end
 from fast_agent.commands.shared_command_intents import (
     MODEL_MANAGER_COMMAND_ACTIONS,
+    TRANSACTIONAL_COMMANDS,
     HistoryActionIntent,
     HistoryReviewAction,
     ModelCommandAction,
@@ -811,14 +812,8 @@ def _parse_shell_input(cmd_line: str) -> ShellCommand:
 def parse_special_input(text: str) -> str | CommandPayload:
     stripped = text.lstrip()
     # Runtime-owned command: preserve shell arguments verbatim and bypass model prompting.
-    if stripped.split(maxsplit=1)[:1] in (
-        ["/tx-verify"],
-        ["/tx-resume"],
-        ["/tx-force-apply"],
-        ["/tx-checkpoints"],
-        ["/tx-diff"],
-        ["/tx-rewind"],
-    ):
+    parts = stripped.split(maxsplit=1)
+    if parts and parts[0] in TRANSACTIONAL_COMMANDS:
         return text
     cmd_line = stripped.splitlines()[0] if stripped.startswith("/") else text
 

@@ -69,12 +69,45 @@ results; `full` additionally creates an isolated Git worktree with checkpoints a
 recovery. Policy approval and final workspace promotion are separate stages.
 
 In `full`, a conversation session retains its Agent and message history across user turns.
-After completion or a rejected promotion, the next user turn starts a new transactional Run
-from the current source workspace, with a fresh Run ID and budget; its worktree is created
-on the first admitted non-READ operation. Automatic verification retries stay in the same Run.
-A failed Run remains stopped and requires a new session, except when source changes aborted
-candidate initialization before execution. In particular, uncertain process termination never
-automatically restarts the Run.
+An ordinary new request starts a new Run from the current source workspace with a fresh
+Run ID and budget. The first admitted non-READ operation creates the candidate Worktree;
+subsequent Runs reuse it. Automatic verification retries stay in the same Run.
+
+If the CLI process dies during an interactive task, start `fast-agent go` again with
+the same workspace, home and execution settings. With session history enabled, Full
+automatically continues a single eligible interrupted task. It opens the old Worktree,
+restores the last recorded budget and asks the Agent to inspect the files and finish
+the task. Explicit cancellations and ordinary completed or failed turns clear the
+restart record.
+
+Use `fast-agent go --resume <session-id>` to choose among multiple interrupted tasks.
+Set `transactional.auto_resume: false` to require explicit selection. This is different
+from `/tx-resume`, which renews the budget for a retained candidate in a live session.
+On Linux, after confirming the old managed Shell session has stopped, the runtime
+can retry a supported literal read (for example `cat main.py`) once under the current
+Policy and budget. For a recognized single-file write such as `echo hello >> a.txt`,
+it can restore the target from the pre-call checkpoint and ask the model to replan.
+This requires an unchanged Git index and no other managed file changes. Inspect
+the candidate before restarting if you edited that same file by hand.
+
+Uncertain operations, including interrupted external calls, suspend the task and
+open the CLI for review. The notice shows the retained directory and available
+actions.
+
+- `/tx-checkpoints` and `/tx-diff <id>` list and preview retained checkpoints.
+- `/tx-resume [instruction]` continues with a fresh budget.
+- `/tx-rewind <id>` restores local files and the saved Git index.
+  Follow with `/tx-resume [instruction]` to continue.
+- Send an ordinary new request to discard the interrupted task and start from
+  the current source workspace.
+
+When effects remain uncertain, the CLI prompts for confirmation before continuing,
+rewinding or discarding the task. Answer `y` only after checking that old processes
+have stopped and reviewing any external effects. Declining or skipping the prompt
+keeps the task suspended. Confirmation cannot override a known live process.
+A checkpoint cannot undo remote operations. Closing the CLI preserves a pending
+review for the next launch. With `auto_resume: false`, select it using `--resume`.
+
 The optional `verification` command is reused only when a Run has actual managed-file changes
 relative to its starting Snapshot. Read-only turns and edits reverted to the starting content
 skip verification and promotion, and are recorded as Agent-completed, not verified. Existing
@@ -173,6 +206,7 @@ transactional:
   mode: coding
   shell_terminal_timeout_seconds: 300
   keep_worktree: true
+  auto_resume: true
   max_tool_calls: 80
   max_llm_calls: 20
   max_wall_time_seconds: 1800

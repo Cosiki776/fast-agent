@@ -85,6 +85,7 @@ class ToolCheckpointFailed(ToolEventBase):
 @dataclass(frozen=True, slots=True, kw_only=True)
 class ToolExecutionStarted(ToolEventBase):
     kind: ClassVar[ToolEventKind] = ToolEventKind.EXECUTION_STARTED
+    local_write_target: str | None = None
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)

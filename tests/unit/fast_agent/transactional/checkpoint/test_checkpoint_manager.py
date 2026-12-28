@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import stat
 import subprocess
 from typing import TYPE_CHECKING
 
@@ -92,6 +93,79 @@ def test_checkpoint_restores_tracked_untracked_delete_and_rename(tmp_path: Path)
     assert (root / "rename-source.txt").read_text(encoding="utf-8") == "rename me\n"
     assert not (root / "rename-target.txt").exists()
     assert not (root / "new.txt").exists()
+
+
+@pytest.mark.parametrize("name", ["tracked.txt", "untracked.txt"])
+def test_interrupted_write_restores_only_the_target(tmp_path: Path, name: str) -> None:
+    root, manager = _worktree(tmp_path)
+    target = root / name
+    target.write_text("earlier agent changes")
+    target.chmod(0o600)
+    other = root / "untouched.txt"
+    other.write_text("unrelated")
+    other_stat = other.stat()
+    checkpoint = manager.create()
+    target.write_text("partial")
+    restored = manager.restore_interrupted_file(checkpoint, target.name)
+    assert restored == checkpoint.workspace_version
+    assert target.read_text() == "earlier agent changes"
+    assert stat.S_IMODE(target.stat().st_mode) == 0o600
+    assert other.stat().st_ino == other_stat.st_ino
+    assert other.stat().st_mtime_ns == other_stat.st_mtime_ns
+
+
+@pytest.mark.parametrize("name", ["created.txt", "tracked.txt"])
+def test_interrupted_write_removes_only_a_new_file(tmp_path: Path, name: str) -> None:
+    root, manager = _worktree(tmp_path)
+    target = root / name
+    target.unlink(missing_ok=True)
+    checkpoint = manager.create()
+    target.write_text("draft")
+    manager.restore_interrupted_file(checkpoint, name)
+    assert not target.exists()
+    assert manager.restore_interrupted_file(checkpoint, name) == checkpoint.workspace_version
+
+
+@pytest.mark.parametrize("change", ["other", "index", "executable", "special", "hardlink", "link"])
+def test_interrupted_write_refuses_unexpected_changes_before_mutating_files(
+    tmp_path: Path, change: str
+) -> None:
+    root, manager = _worktree(tmp_path)
+    target = root / "tracked.txt"
+    checkpoint = manager.create()
+    target.write_text("partial")
+    if change == "other":
+        (root / "extra").write_text("unrelated")
+    elif change == "index":
+        _git(root, "add", "tracked.txt")
+    elif change == "executable":
+        target.chmod(0o755)
+    elif change == "special":
+        target.chmod(0o1644)
+    elif change == "hardlink":
+        (tmp_path / "alias").hardlink_to(target)
+    elif change == "link":
+        outside = tmp_path / "outside"
+        target.rename(outside)
+        target.symlink_to(outside)
+    version = manager.current_version()
+    with pytest.raises(WorkspaceError):
+        manager.restore_interrupted_file(checkpoint, target.name)
+    assert manager.current_version() == version
+    assert target.read_text() == "partial"
+
+
+def test_interrupted_write_refuses_unmanaged_and_redirected_paths(tmp_path: Path) -> None:
+    root, manager = _worktree(tmp_path)
+    (root / ".gitignore").write_text("ignored.txt\n")
+    (root / "nested").mkdir()
+    (root / "alias").symlink_to(root / "nested", target_is_directory=True)
+    checkpoint = manager.create()
+    (root / "ignored.txt").write_text("private")
+    for relative in ("ignored.txt", "../outside", ".git", "alias/new", ".env", "./tracked.txt"):
+        with pytest.raises(WorkspaceError):
+            manager.restore_interrupted_file(checkpoint, relative)
+    assert (root / "ignored.txt").read_text() == "private"
 
 
 def test_checkpoint_records_manifest_and_stable_workspace_version(tmp_path: Path) -> None:

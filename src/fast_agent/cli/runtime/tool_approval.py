@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from typing import Any
 
 from rich.text import Text
@@ -11,6 +12,17 @@ from fast_agent.ui.prompt.input import get_selection_input
 from fast_agent.utils.text import strip_casefold
 
 _ARGUMENT_PREVIEW_LIMIT = 800
+
+
+async def confirm_interrupted_action(action: str) -> bool:
+    """Collect a fresh operator decision, never an answer from piped input."""
+    if not sys.stdin.isatty():
+        return False
+    selection = await get_selection_input(
+        f"Check that old processes have stopped and review any external effects.\n{action}? [y/N] ",
+        options=["y", "yes", "n", "no"],
+    )
+    return strip_casefold(selection or "") in {"y", "yes"}
 
 
 class CliToolApprovalHandler:

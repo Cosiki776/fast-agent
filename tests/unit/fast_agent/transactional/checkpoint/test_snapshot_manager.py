@@ -154,6 +154,16 @@ def test_snapshot_rejects_symlink_escape(tmp_path: Path) -> None:
         snapshots.capture()
 
 
+def test_reopen_rejects_corrupt_baseline_files(tmp_path: Path) -> None:
+    source = _dirty_source(tmp_path)
+    snapshots = WorkspaceSnapshotManager(source, tmp_path / "snapshots")
+    snapshot = snapshots.capture()
+    assert snapshots.load(snapshot.snapshot_id) == snapshot
+    snapshots.stored_entry(snapshot, "tracked.txt").write_text("torn write")
+    with pytest.raises(WorkspaceError, match="corrupted"):
+        snapshots.load(snapshot.snapshot_id)
+
+
 @pytest.mark.parametrize("escaped_path", ["../outside.txt", "/tmp/outside.txt"])
 def test_materialize_rejects_path_escape(tmp_path: Path, escaped_path: str) -> None:
     source = _repository(tmp_path)

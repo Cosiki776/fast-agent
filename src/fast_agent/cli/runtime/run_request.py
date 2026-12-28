@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, Literal
 
 if TYPE_CHECKING:
@@ -80,6 +80,7 @@ class AgentRunRequest:
     subagents: bool | None = None
     subagent_model: str | None = None
     model_base_url: str | None = None
+    transactional_restart: bool = field(default=False, init=False)
 
     def __post_init__(self) -> None:
         self._validate_environment_options()

@@ -75,6 +75,7 @@ compaction:
 #   mode: coding
 #   shell_terminal_timeout_seconds: 300
 #   keep_worktree: true
+#   auto_resume: true # Full interactive sessions: false requires --resume <session-id> after a crash
 #   checkpoint_enabled: true # false: replan on repeated failures without file rollback
 #   max_tool_calls: 80
 #   max_llm_calls: 20

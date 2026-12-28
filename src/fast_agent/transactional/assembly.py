@@ -39,6 +39,7 @@ if TYPE_CHECKING:
     )
     from fast_agent.transactional.checkpoint.worktree import WorktreeManager, WorktreeMetadata
     from fast_agent.transactional.execution import ToolExecutionRequest
+    from fast_agent.transactional.restart import RestartJournal
 
 
 @dataclass(slots=True)
@@ -56,6 +57,7 @@ class TransactionalRuntime:
     controller: TransactionalCodingRun | None = None
     worktree: WorktreeMetadata | None = None
     workspace_state: RunWorkspace | None = None
+    restart: RestartJournal | None = None
     _closed: bool = field(default=False, init=False)
 
     @property
@@ -67,6 +69,8 @@ class TransactionalRuntime:
     @property
     def requires_manual_review(self) -> bool:
         """Whether this Run's Worktree must be retained for manual review."""
+        if self.restart is not None and self.restart.pending:
+            return True
         return self.controller is not None and self.controller.state in {
             RunState.SUSPENDED,
             RunState.FAILED,
@@ -77,11 +81,13 @@ class TransactionalRuntime:
     def close(self) -> None:
         if self._closed:
             return
-        if self.workspace_state is not None:
+        if self.workspace_state is not None and not (self.restart and self.restart.pending):
             self.workspace_state.release_all_checkpoints()
         self.event_store.close()
         if self.run_event_store is not None:
             self.run_event_store.close()
+        if self.restart is not None:
+            self.restart.close()
         self._closed = True
 
 
@@ -106,12 +112,21 @@ class TransactionalRuntimeAssembler:
         snapshot: WorkspaceSnapshot | None = None,
         worktree_manager: WorktreeManager | None = None,
         verification_environment: ShellEnvironment | None = None,
+        resume: bool = False,
     ) -> TransactionalRuntime | None:
         if self._settings.profile is TransactionalProfile.BASELINE:
             return None
 
         active_run_id = run_id or new_run_id()
         run_root = self._runtime_root / str(active_run_id)
+        if resume and (
+            self._settings.profile is not TransactionalProfile.FULL
+            or run_id is None
+            or (worktree is None) != (snapshot is None)
+            or (run_root / "events.sqlite3").resolve() != run_root / "events.sqlite3"
+            or not (run_root / "events.sqlite3").is_file()
+        ):
+            raise ValueError("Resuming requires an existing Full Run and its original workspace")
         event_store = SQLiteEventStore(run_root / "events.sqlite3")
         artifact_store = FileArtifactStore(run_root / "artifacts")
         budget = RunBudgetTracker(self._settings.budget_limits())
@@ -151,6 +166,7 @@ class TransactionalRuntimeAssembler:
                 snapshot,
                 worktree_manager,
                 verification_environment,
+                resume,
             )
         except BaseException:
             event_store.close()
@@ -170,6 +186,7 @@ class TransactionalRuntimeAssembler:
         snapshot: WorkspaceSnapshot | None,
         worktree_manager: WorktreeManager | None,
         verification_environment: ShellEnvironment | None,
+        resume: bool,
     ) -> TransactionalRuntime:
         workspace = RunWorkspace(
             run_id,
@@ -181,6 +198,8 @@ class TransactionalRuntimeAssembler:
             worktree_manager=worktree_manager,
             checkpoint_enabled=self._settings.checkpoint_enabled,
         )
+        if resume:
+            workspace.load_checkpoints()
         policy = CodingToolPolicy(
             workspace.path,
             run_root,
@@ -205,7 +224,14 @@ class TransactionalRuntimeAssembler:
             return decision.reason if decision.disposition is GovernanceDisposition.DENY else None
 
         run_events = SQLiteRunEventStore(event_store.path)
-        run_events.append(RunStarted(run_id=run_id, profile=self._settings.profile.value))
+        try:
+            if resume:
+                run_events.replay(run_id)
+            else:
+                run_events.append(RunStarted(run_id=run_id, profile=self._settings.profile.value))
+        except BaseException:
+            run_events.close()
+            raise
         failure_classifier = FailureClassifier(workspace=workspace.path)
         recovery = RecoveryController(run_budget=budget, failure_classifier=failure_classifier)
         coordinator = TransactionCoordinator(

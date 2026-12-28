@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from fast_agent.transactional.checkpoint._git import (
@@ -12,8 +13,6 @@ from fast_agent.transactional.checkpoint._git import (
 )
 
 if TYPE_CHECKING:
-    from pathlib import Path
-
     from fast_agent.transactional.models import RunId
 
 
@@ -48,6 +47,28 @@ class WorktreeManager:
             worktree_path=path,
             run_id=run_id,
         )
+
+    def load(self, run_id: RunId, *, baseline: str) -> WorktreeMetadata:
+        """Reattach the original detached checkout without resetting its contents."""
+        path = self.worktrees_root / _run_directory_name(run_id)
+        worktree = WorktreeMetadata(self.repository_root, baseline, path, run_id)
+        self._managed_path(worktree)
+        if not path.is_dir() or repository_root(path) != path:
+            raise WorkspaceError(f"Missing or invalid Run worktree: {path}")
+        common = git(
+            self.repository_root, "rev-parse", "--path-format=absolute", "--git-common-dir"
+        )
+        git_dir = Path(git(path, "rev-parse", "--absolute-git-dir")).resolve()
+        if git_dir.parent != Path(common).resolve() / "worktrees":
+            raise WorkspaceError("Run worktree belongs to a different repository")
+        registered = (git_dir / "gitdir").read_text().strip()
+        if (
+            (git_dir / registered).resolve() != path / ".git"
+            or git(path, "rev-parse", "HEAD") != baseline
+            or git(path, "branch", "--show-current")
+        ):
+            raise WorkspaceError("Run worktree registration or baseline has changed")
+        return worktree
 
     def cleanup(self, worktree: WorktreeMetadata) -> None:
         """Explicitly remove a managed worktree; repeated cleanup is harmless."""

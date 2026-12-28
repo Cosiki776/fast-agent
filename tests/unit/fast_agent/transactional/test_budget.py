@@ -5,6 +5,7 @@ import pytest
 from fast_agent.transactional.budget import (
     BudgetDimension,
     RunBudgetLimits,
+    RunBudgetSnapshot,
     RunBudgetTracker,
 )
 
@@ -155,3 +156,58 @@ def test_budget_limits_reject_negative_values() -> None:
         RunBudgetLimits(max_tool_calls=-1)
     with pytest.raises(ValueError, match="non-negative"):
         RunBudgetLimits(max_wall_time_seconds=-0.1)
+
+
+def test_restart_preserves_spent_budget_and_charges_only_active_time() -> None:
+    now = 80.0
+    limits = RunBudgetLimits(
+        max_llm_calls=1,
+        max_tokens=10,
+        max_tool_calls=1,
+        max_artifact_output_bytes=32,
+        max_recovery_attempts=1,
+        max_wall_time_seconds=10,
+    )
+    saved: list[RunBudgetSnapshot] = []
+    original = RunBudgetTracker(limits, clock=lambda: now)
+    original.on_change(saved.append)
+    original.start_llm_call()
+    original.record_token_usage(10)
+    original.start_tool_call()
+    original.record_artifact_output(32)
+    now += 7
+    original.start_recovery()
+
+    now = 1.0
+    resumed = RunBudgetTracker(limits, clock=lambda: now)
+    resumed.restore(saved[-1])
+    resumed.on_change(saved.append)
+    assert resumed.start_llm_call().exhausted == (BudgetDimension.LLM_CALLS, BudgetDimension.TOKENS)
+    assert resumed.start_tool_call().exhausted == (
+        BudgetDimension.TOOL_CALLS,
+        BudgetDimension.ARTIFACT_OUTPUT_BYTES,
+    )
+    assert resumed.start_recovery().exhausted == (BudgetDimension.RECOVERY_ATTEMPTS,)
+    assert resumed.remaining_wall_time_seconds() == 3.0
+    now += 3
+    assert not resumed.check_wall_time().allowed
+
+    resumed.reset()
+    assert saved[-1].llm_calls == 0
+    assert resumed.start_tool_call().allowed
+    assert saved[-1].tool_calls == 1
+
+
+def test_restart_charges_inflight_calls_and_preserves_unknown_usage() -> None:
+    limits = RunBudgetLimits(max_llm_calls=2)
+    original = RunBudgetTracker(limits)
+    saved: list[RunBudgetSnapshot] = []
+    original.on_change(saved.append)
+    original.start_llm_call()
+    original.record_token_usage(None)
+    original.start_llm_call()
+
+    resumed = RunBudgetTracker(limits)
+    resumed.restore(saved[-1])
+    assert resumed.snapshot.total_tokens is None
+    assert not resumed.start_llm_call().allowed

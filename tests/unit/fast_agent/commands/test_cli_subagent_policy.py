@@ -25,6 +25,7 @@ def _request(
     *,
     subagents: bool | None = None,
     subagent_model: str | None = None,
+    message: str | None = None,
 ):
     return build_command_run_request(
         name="test",
@@ -37,7 +38,7 @@ def _request(
         agent_cards=None,
         card_tools=None,
         model="passthrough",
-        message=None,
+        message=message,
         prompt_file=None,
         result_file=None,
         resume=None,
@@ -147,17 +148,53 @@ def test_transactional_profile_disables_subagents_and_runtime_reenable(tmp_path:
 
 
 @pytest.mark.unit
-@pytest.mark.parametrize(("field", "value"), [("no_home", True), ("resume", "latest")])
+@pytest.mark.parametrize(
+    ("profile", "field", "value"), [("full", "no_home", True), ("reducer", "resume", "latest")]
+)
 def test_transactional_profile_rejects_unsupported_startup_before_build(
     tmp_path: Path,
+    profile: str,
     field: str,
     value: object,
 ) -> None:
     config_path = tmp_path / "fast-agent.yaml"
-    config_path.write_text("transactional:\n  profile: full\n", encoding="utf-8")
+    config_path.write_text(f"transactional:\n  profile: {profile}\n", encoding="utf-8")
     request = _request(tmp_path)
     request.config_path = str(config_path)
     setattr(request, field, value)
 
     with pytest.raises(ValueError, match="transactional"):
         _apply_transactional_request_constraints(request)
+
+
+@pytest.mark.unit
+@pytest.mark.parametrize(
+    ("message", "resume", "auto_resume"),
+    [
+        (None, "chosen-session", True),
+        (None, "chosen-session", False),
+        ("Different task", None, True),
+        (None, None, False),
+    ],
+)
+def test_full_cli_does_not_select_another_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    message: str | None,
+    resume: str | None,
+    auto_resume: bool,
+) -> None:
+    config_path = tmp_path / "fast-agent.yaml"
+    config_path.write_text(f"transactional:\n  profile: full\n  auto_resume: {auto_resume}\n")
+    monkeypatch.setattr(
+        "fast_agent.transactional.restart.discover_interrupted_session",
+        lambda *_: "unrequested-session",
+    )
+    request = _request(tmp_path, message=message)
+    request.config_path = str(config_path)
+    request.resume = resume
+
+    _apply_transactional_request_constraints(request)
+
+    assert request.resume == resume
+    assert request.transactional_restart is (message is None)

@@ -13,6 +13,7 @@ from fast_agent.core.internal_resources import (
     read_internal_resource,
 )
 from fast_agent.tools.environment_config import (
+    BubblewrapEnvironmentSpec,
     CustomEnvironmentSpec,
     DockerEnvironmentSpec,
     EnvironmentMountSpec,
@@ -82,6 +83,7 @@ def test_execution_environment_internal_resource_covers_schema_fields() -> None:
     content = read_internal_resource("internal://fast-agent/execution-environments")
     models = (
         LocalEnvironmentSpec,
+        BubblewrapEnvironmentSpec,
         DockerEnvironmentSpec,
         EnvironmentMountSpec,
         HuggingFaceEnvironmentSpec,

@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 from mcp.types import CallToolResult, TextContent
 
+from fast_agent.tools.execution_permissions import network_access_scope
 from fast_agent.transactional.context.reducers import (
     ToolResultReducer,
     bounded_fallback_result,
@@ -149,6 +150,7 @@ class TransactionCoordinator:
 
         denial_reason = self._denial_reason(request) if self._denial_reason is not None else None
         governed = False
+        network_access = False
         if denial_reason is None and self._governance_gate is not None:
             from fast_agent.transactional.governance import GovernanceDisposition
 
@@ -159,6 +161,7 @@ class TransactionCoordinator:
             if denial_reason is None and self._classify_effect(request) is not effect:
                 denial_reason = "tool effect changed during governance"
             governed = denial_reason is None
+            network_access = governed and decision.network_access
         elif denial_reason is None and effect is ToolEffect.EXTERNAL_UNKNOWN:
             denial_reason = f"tool effect is unknown: {request.tool_name}"
         if denial_reason is None and self._prepare_execution is not None:
@@ -264,7 +267,8 @@ class TransactionCoordinator:
             )
         )
         try:
-            outcome = await call_next()
+            with network_access_scope(network_access):
+                outcome = await call_next()
         except ToolExecutionUncertainError as exc:
             self._event_store.append(
                 ToolExecutionFailed(

@@ -6,6 +6,7 @@ from typing import TYPE_CHECKING, cast
 import pytest
 from mcp.types import CallToolResult, TextContent
 
+from fast_agent.tools.execution_permissions import network_access_approved
 from fast_agent.transactional.budget import RunBudgetLimits, RunBudgetTracker
 from fast_agent.transactional.context.reducers import (
     CodingToolResultReducer,
@@ -49,6 +50,7 @@ if TYPE_CHECKING:
 
     from fast_agent.transactional.coordinator import ToolDenialResolver
     from fast_agent.transactional.events import ToolEvent
+    from fast_agent.transactional.governance import ToolGovernanceGate
     from fast_agent.transactional.recovery.classifier import ToolEffectClassifier
 
 
@@ -121,6 +123,7 @@ def _coordinator(
     checkpoint_restorer: Callable[[str], str] | None = None,
     checkpoint_releaser: Callable[[str], None] | None = None,
     run_event_store: SQLiteRunEventStore | None = None,
+    governance_gate: ToolGovernanceGate | None = None,
     transaction_id_factory: Callable[[], TransactionId] = lambda: TRANSACTION_ID,
 ) -> tuple[TransactionCoordinator, SQLiteEventStore, FileArtifactStore]:
     event_store = SQLiteEventStore(tmp_path / "events.sqlite3")
@@ -137,9 +140,35 @@ def _coordinator(
         effect_classifier=effect_classifier,
         recovery_controller=recovery_controller,
         run_event_store=run_event_store,
+        governance_gate=governance_gate,
         transaction_id_factory=transaction_id_factory,
     )
     return coordinator, event_store, artifact_store
+
+
+@pytest.mark.asyncio
+async def test_approved_network_capability_is_scoped_to_one_execution(tmp_path: Path) -> None:
+    from fast_agent.transactional.governance import GovernanceDecision
+
+    class Gate:
+        async def evaluate(
+            self, request: ToolExecutionRequest, effect: ToolEffect, /
+        ) -> GovernanceDecision:
+            del request, effect
+            return GovernanceDecision.allow(network_access=True)
+
+    coordinator, event_store, _ = _coordinator(tmp_path, governance_gate=Gate())
+
+    async def call_next() -> ToolExecutionOutcome:
+        assert network_access_approved() is True
+        return ToolExecutionOutcome(result=_result("done"))
+
+    try:
+        assert network_access_approved() is False
+        await coordinator.coordinate(_request(), call_next)
+        assert network_access_approved() is False
+    finally:
+        event_store.close()
 
 
 def _events(event_store: SQLiteEventStore) -> list[ToolEvent]:

@@ -540,7 +540,15 @@ class McpAgent(ABC, ToolAgent):
         remaining_run_seconds: Callable[[], float | None],
     ) -> None:
         """Bind this agent's supported local shell and filesystem to one Run worktree."""
+        from fast_agent.tools.execution_environment import (
+            EnvironmentFilesystem,
+            WorkspaceBindableEnvironment,
+        )
+
         root = workspace.resolve()
+        environment = self._shell_environment
+        if isinstance(environment, WorkspaceBindableEnvironment):
+            environment.bind_workspace(root)
         self.enable_shell(root)
         if self._shell_runtime is None:
             raise RuntimeError("Transactional coding requires a shell runtime")
@@ -553,6 +561,10 @@ class McpAgent(ABC, ToolAgent):
                 remaining_run_seconds=remaining_run_seconds,
             )
         )
+        if isinstance(environment, EnvironmentFilesystem):
+            self._drop_local_filesystem_runtime()
+            self._maybe_enable_local_filesystem_runtime(root)
+            return
         edit_flags = self._shell_edit_tool_flags()
         local_runtime = LocalFilesystemRuntime(
             self.logger,

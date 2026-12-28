@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from fast_agent.mcp.tool_permission_handler import ToolPermissionHandler
+    from fast_agent.tools.execution_environment import ShellEnvironment
     from fast_agent.transactional.checkpoint.snapshot import (
         WorkspaceSnapshot,
         WorkspaceSnapshotManager,
@@ -102,6 +103,7 @@ class TransactionalRuntimeAssembler:
         snapshot_manager: WorkspaceSnapshotManager | None = None,
         snapshot: WorkspaceSnapshot | None = None,
         worktree_manager: WorktreeManager | None = None,
+        verification_environment: ShellEnvironment | None = None,
     ) -> TransactionalRuntime | None:
         if self._settings.profile is TransactionalProfile.BASELINE:
             return None
@@ -146,6 +148,7 @@ class TransactionalRuntimeAssembler:
                 snapshot_manager,
                 snapshot,
                 worktree_manager,
+                verification_environment,
             )
         except BaseException:
             event_store.close()
@@ -164,6 +167,7 @@ class TransactionalRuntimeAssembler:
         snapshot_manager: WorkspaceSnapshotManager | None,
         snapshot: WorkspaceSnapshot | None,
         worktree_manager: WorktreeManager | None,
+        verification_environment: ShellEnvironment | None,
     ) -> TransactionalRuntime:
         if worktree is not None and worktree.run_id != run_id:
             event_store.close()
@@ -222,14 +226,17 @@ class TransactionalRuntimeAssembler:
         def make_verifier() -> CompletionVerifier | None:
             if self._settings.verification is None:
                 return None
-            from fast_agent.core.logging.logger import get_logger
-            from fast_agent.tools.local_shell_executor import LocalShellExecutor
+            environment = verification_environment
+            if environment is None:
+                from fast_agent.core.logging.logger import get_logger
+                from fast_agent.tools.local_shell_executor import LocalShellExecutor
 
-            return CompletionVerifier(
-                LocalShellExecutor(
+                environment = LocalShellExecutor(
                     logger=get_logger(__name__),
                     working_directory=workspace.path,
-                ),
+                )
+            return CompletionVerifier(
+                environment,
                 artifact_store,
                 governance_gate=governance_gate,
                 run_id=run_id,

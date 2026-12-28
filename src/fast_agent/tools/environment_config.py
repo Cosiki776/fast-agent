@@ -106,6 +106,33 @@ class LocalEnvironmentSpec(BaseModel):
     )
 
 
+class BubblewrapEnvironmentSpec(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["bubblewrap"] = Field(
+        description="Run each shell and filesystem operation in a Bubblewrap sandbox."
+    )
+    cwd: str | None = Field(
+        default=None,
+        description=(
+            "Writable workspace exposed inside the sandbox. Relative paths resolve against "
+            "the workspace root. A full transactional Run rebinds this to its Worktree."
+        ),
+        examples=["."],
+    )
+    env: dict[str, str] = Field(
+        default_factory=dict,
+        description="Explicit environment variables added after clearing the host environment.",
+    )
+    network: Literal["none", "approved"] = Field(
+        default="approved",
+        description=(
+            "Network policy. `none` always isolates the network; `approved` shares the host "
+            "network only for a single Policy-approved call."
+        ),
+    )
+
+
 class DockerEnvironmentSpec(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -233,6 +260,7 @@ class CustomEnvironmentSpec(BaseModel):
 
 EnvironmentSpec = Annotated[
     LocalEnvironmentSpec
+    | BubblewrapEnvironmentSpec
     | DockerEnvironmentSpec
     | HuggingFaceEnvironmentSpec
     | CustomEnvironmentSpec,
@@ -241,6 +269,7 @@ EnvironmentSpec = Annotated[
 
 EnvironmentSpecModel = (
     LocalEnvironmentSpec
+    | BubblewrapEnvironmentSpec
     | DockerEnvironmentSpec
     | HuggingFaceEnvironmentSpec
     | CustomEnvironmentSpec

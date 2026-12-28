@@ -359,6 +359,7 @@ def test_policy_requires_approval_for_external_shell_command(
     )
 
     assert decision.disposition is GovernanceDisposition.REQUIRE_APPROVAL
+    assert decision.network_access is True
 
 
 @pytest.mark.asyncio
@@ -458,7 +459,26 @@ async def test_gate_allows_one_approved_unknown_tool(tmp_path: Path) -> None:
     )
 
     assert decision.disposition is GovernanceDisposition.ALLOW
+    assert decision.network_access is False
     assert handler.calls == 1
+
+
+@pytest.mark.asyncio
+async def test_gate_grants_network_only_for_approved_shell_call(tmp_path: Path) -> None:
+    policy, _ = _policy(tmp_path)
+    gate = CodingToolGovernanceGate(
+        policy,
+        current_workspace_version=lambda: "version-1",
+        permission_handler=_PermissionHandler(ToolPermissionResult.allow()),
+    )
+
+    decision = await gate.evaluate(
+        _request("execute", {"command": "curl https://example.test"}),
+        ToolEffect.WORKSPACE_WRITE,
+    )
+
+    assert decision.disposition is GovernanceDisposition.ALLOW
+    assert decision.network_access is True
 
 
 @pytest.mark.asyncio

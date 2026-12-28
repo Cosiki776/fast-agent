@@ -1049,6 +1049,7 @@ class AgentHarness:
                 self._fast_agent.workspace_root,
                 runtime_root / "worktrees",
             )
+            self._bind_environment_to_source_workspace()
 
         runtime = TransactionalRuntimeAssembler(transactional, runtime_root / "runs").assemble(
             run_id=run_id,
@@ -1057,10 +1058,24 @@ class AgentHarness:
             snapshot_manager=snapshot_manager,
             snapshot=snapshot,
             worktree_manager=worktree_manager,
+            verification_environment=self._transactional_verification_environment(),
         )
         if runtime is None:
             raise RuntimeError("Transactional runtime assembly unexpectedly returned baseline")
         return runtime, worktree_manager
+
+    def _transactional_verification_environment(self) -> ShellEnvironment | None:
+        from fast_agent.tools.execution_environment import WorkspaceBindableEnvironment
+
+        environment = self._shell_environment
+        return environment if isinstance(environment, WorkspaceBindableEnvironment) else None
+
+    def _bind_environment_to_source_workspace(self) -> None:
+        from fast_agent.tools.execution_environment import WorkspaceBindableEnvironment
+
+        environment = self._shell_environment
+        if isinstance(environment, WorkspaceBindableEnvironment):
+            environment.bind_workspace(self._fast_agent.workspace_root, read_only=True)
 
     @staticmethod
     def _bind_deferred_workspace(instance: AgentInstance, runtime: TransactionalRuntime) -> None:

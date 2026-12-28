@@ -30,6 +30,10 @@
 #   local:
 #     type: local
 #     cwd: .
+#   txagent-sandbox:
+#     type: bubblewrap
+#     cwd: .
+#     network: approved
 #   ubuntu:
 #     type: docker
 #     image: ubuntu:24.04

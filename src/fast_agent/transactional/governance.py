@@ -132,18 +132,27 @@ class GovernanceDisposition(StrEnum):
 class GovernanceDecision:
     disposition: GovernanceDisposition
     reason: str
+    network_access: bool = False
 
     @classmethod
-    def allow(cls) -> GovernanceDecision:
-        return cls(GovernanceDisposition.ALLOW, "coding policy allowed the tool")
+    def allow(cls, *, network_access: bool = False) -> GovernanceDecision:
+        return cls(
+            GovernanceDisposition.ALLOW,
+            "coding policy allowed the tool",
+            network_access=network_access,
+        )
 
     @classmethod
     def deny(cls, reason: str) -> GovernanceDecision:
         return cls(GovernanceDisposition.DENY, reason)
 
     @classmethod
-    def require_approval(cls, reason: str) -> GovernanceDecision:
-        return cls(GovernanceDisposition.REQUIRE_APPROVAL, reason)
+    def require_approval(cls, reason: str, *, network_access: bool = False) -> GovernanceDecision:
+        return cls(
+            GovernanceDisposition.REQUIRE_APPROVAL,
+            reason,
+            network_access=network_access,
+        )
 
 
 class ToolGovernanceGate(Protocol):
@@ -304,7 +313,8 @@ class CodingToolPolicy:
             return GovernanceDecision.deny("destructive remote command is forbidden")
         if _SHELL_APPROVAL_COMMAND.search(normalized):
             return GovernanceDecision.require_approval(
-                "shell command may produce external network side effects"
+                "shell command may produce external network side effects",
+                network_access=True,
             )
         return None
 
@@ -364,7 +374,7 @@ class CodingToolGovernanceGate:
             return GovernanceDecision.deny("approval context changed during policy revalidation")
         if self._approval_binding(request) != binding:
             return GovernanceDecision.deny("approval context changed before tool execution")
-        return GovernanceDecision.allow()
+        return GovernanceDecision.allow(network_access=decision.network_access)
 
     def _approval_binding(self, request: ToolExecutionRequest) -> ApprovalBinding:
         current_version = self._current_workspace_version

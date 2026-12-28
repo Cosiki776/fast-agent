@@ -1,0 +1,2 @@
+class FutureVersionError(ValueError):
+    pass

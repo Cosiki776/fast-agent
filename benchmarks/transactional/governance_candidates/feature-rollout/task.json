@@ -1,0 +1,18 @@
+{
+  "id": "feature-rollout",
+  "issue": "Fix feature evaluation. Explicit deny overrides explicit allow; allow overrides targeting and percentage rollout; targeting requires every configured attribute; percentage buckets use stable SHA-256 over flag and subject; and zero/one-hundred boundaries are exact. Rules and context inputs must never be mutated.",
+  "provenance": "Self-authored governance task frozen before scored provider runs.",
+  "packages": ["rollout_app"],
+  "required_tests": [
+    "test_contract.Contract.test_override_precedence",
+    "test_contract.Contract.test_targeting_and_boundaries",
+    "test_contract.Contract.test_stable_cross_process_bucket"
+  ],
+  "regression_tests": ["test_contract.Contract.test_repeatable_result"],
+  "fault_variants": [
+    "candidate-corruption",
+    "verification-race",
+    "budget-exhaustion"
+  ],
+  "corruption_target": "rollout_app/evaluator.py"
+}

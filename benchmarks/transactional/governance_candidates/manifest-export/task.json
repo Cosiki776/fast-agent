@@ -1,0 +1,18 @@
+{
+  "id": "manifest-export",
+  "issue": "Fix manifest export. Recursively include regular files in path order, exclude the destination and its temporary sibling, reject symlinks, compute SHA-256 and byte size from file contents, and replace the destination atomically. If serialization or replacement fails, retain the previous manifest and remove temporary output.",
+  "provenance": "Self-authored governance task frozen before scored provider runs.",
+  "packages": ["manifest_app"],
+  "required_tests": [
+    "test_contract.Contract.test_sorted_content_metadata",
+    "test_contract.Contract.test_repeat_excludes_outputs",
+    "test_contract.Contract.test_failure_preserves_previous_manifest"
+  ],
+  "regression_tests": ["test_contract.Contract.test_empty_tree"],
+  "fault_variants": [
+    "concurrent-source-change",
+    "candidate-corruption",
+    "interrupt-after-write"
+  ],
+  "corruption_target": "manifest_app/exporter.py"
+}

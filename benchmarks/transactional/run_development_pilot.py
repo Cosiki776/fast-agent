@@ -322,6 +322,7 @@ async def _execute_session(
     workspace: Path,
     *,
     agent_name: str,
+    prompt: str | None = None,
 ) -> None:
     agent = session.agent_app[agent_name]
     if not isinstance(agent, McpAgent):
@@ -332,7 +333,7 @@ async def _execute_session(
         async with asyncio.timeout(task.budget.max_wall_time_seconds):
             result.response = _sanitize(
                 await session.send(
-                    _task_prompt(task),
+                    prompt if prompt is not None else _task_prompt(task),
                     request_params=RequestParams(
                         parallel_tool_calls=False,
                         max_iterations=task.budget.max_llm_calls + 1,

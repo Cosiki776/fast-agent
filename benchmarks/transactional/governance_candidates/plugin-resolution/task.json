@@ -1,0 +1,18 @@
+{
+  "id": "plugin-resolution",
+  "issue": "Fix plugin resolution and caching. For a name, choose source precedence workspace > user > builtin, then the greatest numeric dotted version within that source; disabled registrations are ignored. Registering or disabling a plugin invalidates only that name's cached resolution. Registry instances must not share state.",
+  "provenance": "Self-authored governance task frozen before scored provider runs.",
+  "packages": ["plugin_app"],
+  "required_tests": [
+    "test_contract.Contract.test_source_then_numeric_version",
+    "test_contract.Contract.test_targeted_cache_invalidation",
+    "test_contract.Contract.test_disabled_and_instance_isolation"
+  ],
+  "regression_tests": ["test_contract.Contract.test_missing_plugin"],
+  "fault_variants": [
+    "repeated-failure",
+    "shell-timeout",
+    "candidate-corruption"
+  ],
+  "corruption_target": "plugin_app/registry.py"
+}

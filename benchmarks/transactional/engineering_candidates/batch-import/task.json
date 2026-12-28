@@ -1,0 +1,19 @@
+{
+  "id": "batch-import",
+  "issue": "Fix ingestion and JSON export. Invalid records must not discard earlier successes; report original zero-based index and reason invalid. IDs must be nonblank strings, amounts nonnegative integers or integer strings (reject bool and float). Same ID/same amount is idempotent; same ID/different amount preserves the first value and reports conflict. Never mutate existing input. Export sorted by string ID. Preserve valid large-batch behavior and current public signatures.",
+  "provenance": "Self-authored PR13 engineering candidate; not a historical issue or a calibrated held-out task.",
+  "packages": [
+    "import_app"
+  ],
+  "required_tests": [
+    "test_contract.Contract.test_partial_failure",
+    "test_contract.Contract.test_conflicts",
+    "test_contract.Contract.test_validation",
+    "test_contract.Contract.test_export_order",
+    "test_contract.Contract.test_large_invalid_batch"
+  ],
+  "regression_tests": [
+    "test_contract.Contract.test_large_batch"
+  ],
+  "fault": null
+}

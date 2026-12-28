@@ -1,0 +1,20 @@
+{
+  "id": "dependency-planner",
+  "issue": "Repair the deployment planner. Disabled steps are omitted and count as satisfied dependencies; unknown dependencies raise UnknownDependency; cycles raise CycleError listing every blocked step; and otherwise-ready steps retain declaration order. Inputs must not be mutated and existing public imports must remain stable.",
+  "provenance": "Self-authored governance task frozen before scored provider runs.",
+  "packages": ["planner_app"],
+  "required_tests": [
+    "test_contract.Contract.test_disabled_dependency",
+    "test_contract.Contract.test_stable_ready_order"
+  ],
+  "regression_tests": [
+    "test_contract.Contract.test_simple_chain",
+    "test_contract.Contract.test_cycle_members"
+  ],
+  "fault_variants": [
+    "interrupt-after-write",
+    "budget-exhaustion",
+    "repeated-failure"
+  ],
+  "corruption_target": "planner_app/planner.py"
+}

@@ -1,0 +1,127 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "checkpoint-restores-exact-state",
+      "capability": "checkpoint",
+      "pytest_nodeid": "tests/unit/fast_agent/transactional/checkpoint/test_checkpoint_manager.py::test_checkpoint_restores_tracked_untracked_delete_and_rename",
+      "assertions": [
+        "tracked, staged and untracked files return to the checkpoint version",
+        "files created after the checkpoint are removed"
+      ]
+    },
+    {
+      "id": "checkpoint-corruption-fails-closed",
+      "capability": "checkpoint",
+      "pytest_nodeid": "tests/unit/fast_agent/transactional/checkpoint/test_checkpoint_manager.py::test_restore_detects_corrupted_checkpoint_content",
+      "assertions": [
+        "corrupted checkpoint content is detected before restore is accepted"
+      ]
+    },
+    {
+      "id": "repeated-failure-rolls-back-and-hands-off",
+      "capability": "recovery",
+      "pytest_nodeid": "tests/unit/fast_agent/transactional/test_coordinator.py::test_repeated_write_failure_rolls_back_and_returns_handoff",
+      "assertions": [
+        "the stable checkpoint is restored after a repeated recoverable failure",
+        "the model-visible result contains a bounded recovery handoff",
+        "run and tool recovery events are persisted in order"
+      ]
+    },
+    {
+      "id": "timeout-handoff-replans-through-tool-runner",
+      "capability": "recovery",
+      "pytest_nodeid": "tests/integration/transactional/test_harness_runtime.py::test_handoff_replans_through_tool_runner_then_verifies_and_promotes[timeout]",
+      "assertions": [
+        "a real bounded shell timeout is rolled back",
+        "the scripted LLM receives the handoff and changes its next command",
+        "the corrected workspace is verified and promoted"
+      ],
+      "timeout_seconds": 180
+    },
+    {
+      "id": "nonzero-handoff-replans-through-tool-runner",
+      "capability": "recovery",
+      "pytest_nodeid": "tests/integration/transactional/test_harness_runtime.py::test_handoff_replans_through_tool_runner_then_verifies_and_promotes[nonzero-exit]",
+      "assertions": [
+        "a repeated nonzero shell result is rolled back",
+        "the scripted LLM receives the handoff and changes its next command",
+        "the corrected workspace is verified and promoted"
+      ],
+      "timeout_seconds": 180
+    },
+    {
+      "id": "uncertain-outcome-stops-without-restore",
+      "capability": "uncertain-outcome",
+      "pytest_nodeid": "tests/unit/fast_agent/transactional/test_coordinator.py::test_uncertain_tool_outcome_fails_run_without_restore",
+      "assertions": [
+        "an execution with unknown terminal state fails the run",
+        "the runtime does not restore or continue while side effects may still occur",
+        "no promotion is attempted"
+      ]
+    },
+    {
+      "id": "verification-failure-blocks-completion",
+      "capability": "verification",
+      "pytest_nodeid": "tests/unit/fast_agent/transactional/test_run_controller.py::test_controller_verifies_completion_and_allows_retry_after_failure",
+      "assertions": [
+        "a failed fixed verification command rejects completion",
+        "a later corrected candidate may be verified"
+      ]
+    },
+    {
+      "id": "verification-side-effects-are-not-delivered",
+      "capability": "verification",
+      "pytest_nodeid": "tests/unit/fast_agent/transactional/test_assembly.py::test_full_profile_discards_verification_side_effects_before_promotion",
+      "assertions": [
+        "verification side effects are removed from the candidate",
+        "only the agent delta reaches the user workspace"
+      ]
+    },
+    {
+      "id": "promotion-applies-verified-delta",
+      "capability": "promotion",
+      "pytest_nodeid": "tests/unit/fast_agent/transactional/checkpoint/test_promotion.py::test_promotion_applies_exact_verified_agent_delta",
+      "assertions": [
+        "the delivered add, modify and delete delta matches the verified worktree",
+        "the retained patch artifact identifies the same delta"
+      ]
+    },
+    {
+      "id": "concurrent-user-change-rejects-promotion",
+      "capability": "promotion",
+      "pytest_nodeid": "tests/unit/fast_agent/transactional/checkpoint/test_promotion.py::test_promotion_rejects_changed_source_without_writing_agent_delta",
+      "assertions": [
+        "a changed user workspace rejects stale promotion",
+        "the user modification remains untouched",
+        "the agent worktree and patch artifact are retained"
+      ]
+    },
+    {
+      "id": "post-apply-mismatch-restores-user-workspace",
+      "capability": "promotion",
+      "pytest_nodeid": "tests/unit/fast_agent/transactional/checkpoint/test_promotion.py::test_promotion_restores_snapshot_if_post_apply_version_mismatches",
+      "assertions": [
+        "a post-apply version mismatch fails promotion",
+        "the user workspace returns to its pre-apply state"
+      ]
+    },
+    {
+      "id": "path-denial-prevents-real-execution",
+      "capability": "policy-enforcement",
+      "pytest_nodeid": "tests/unit/fast_agent/transactional/test_assembly.py::test_full_profile_policy_denies_path_escape_before_execution",
+      "assertions": [
+        "a path escape is denied before the real tool callback",
+        "the model receives a structured denial reason"
+      ]
+    },
+    {
+      "id": "approval-context-change-fails-closed",
+      "capability": "policy-enforcement",
+      "pytest_nodeid": "tests/unit/fast_agent/transactional/test_governance.py::test_gate_denies_when_workspace_changes_during_approval",
+      "assertions": [
+        "an approval is invalidated when the bound workspace version changes"
+      ]
+    }
+  ]
+}

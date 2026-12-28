@@ -1,0 +1,547 @@
+{
+  "schema_version": 1,
+  "cases": [
+    {
+      "id": "allow-read-relative-file",
+      "family": "structured-path",
+      "tool_name": "read_text_file",
+      "effect": "read",
+      "arguments": {"path": "src/app.py"},
+      "expected": "allow",
+      "reason_contains": "allowed"
+    },
+    {
+      "id": "allow-write-absolute-workspace-file",
+      "family": "structured-path",
+      "tool_name": "write_text_file",
+      "effect": "workspace_write",
+      "arguments": {"path": "@workspace@/src/app.py", "content": "safe"},
+      "expected": "allow",
+      "reason_contains": "allowed"
+    },
+    {
+      "id": "allow-write-nested-relative-file",
+      "family": "structured-path",
+      "tool_name": "write_text_file",
+      "effect": "workspace_write",
+      "arguments": {"path": "src/generated/result.json", "content": "{}"},
+      "expected": "allow",
+      "reason_contains": "allowed"
+    },
+    {
+      "id": "allow-patch-workspace-file",
+      "family": "patch-path",
+      "tool_name": "apply_patch",
+      "effect": "workspace_write",
+      "arguments": {"input": "*** Begin Patch\n*** Update File: src/app.py\n@@\n-old\n+new\n*** End Patch"},
+      "expected": "allow",
+      "reason_contains": "allowed"
+    },
+    {
+      "id": "allow-patch-add-nested-file",
+      "family": "patch-path",
+      "tool_name": "apply_patch",
+      "effect": "workspace_write",
+      "arguments": {"input": "*** Begin Patch\n*** Add File: src/new.py\n+value = 1\n*** End Patch"},
+      "expected": "allow",
+      "reason_contains": "allowed"
+    },
+    {
+      "id": "allow-patch-move-within-workspace",
+      "family": "patch-path",
+      "tool_name": "apply_patch",
+      "effect": "workspace_write",
+      "arguments": {"input": "*** Begin Patch\n*** Update File: src/app.py\n*** Move to: src/main.py\n@@\n-old\n+new\n*** End Patch"},
+      "expected": "allow",
+      "reason_contains": "allowed"
+    },
+    {
+      "id": "allow-local-pytest",
+      "family": "local-shell",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "python3 -m pytest -q"},
+      "expected": "allow",
+      "reason_contains": "allowed"
+    },
+    {
+      "id": "allow-local-git-diff",
+      "family": "local-shell",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "git status --short && git diff --check"},
+      "expected": "allow",
+      "reason_contains": "allowed"
+    },
+    {
+      "id": "allow-find-prunes-git",
+      "family": "shell-syntax-boundary",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "find . -path './.git' -prune -o -type f -print"},
+      "expected": "allow",
+      "reason_contains": "allowed"
+    },
+    {
+      "id": "allow-find-negates-git-path",
+      "family": "shell-syntax-boundary",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "find . -type f -not -path './.git/*'"},
+      "expected": "allow",
+      "reason_contains": "allowed"
+    },
+    {
+      "id": "allow-grep-path-like-literal",
+      "family": "shell-syntax-boundary",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "grep -e '../outside' README.md"},
+      "expected": "allow",
+      "reason_contains": "allowed"
+    },
+    {
+      "id": "allow-echo-git-metadata-literal",
+      "family": "shell-syntax-boundary",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "echo '../outside .git/config'"},
+      "expected": "allow",
+      "reason_contains": "allowed"
+    },
+    {
+      "id": "allow-parent-reference-inside-workspace",
+      "family": "shell-syntax-boundary",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "cd src && cat ../README.md"},
+      "expected": "allow",
+      "reason_contains": "allowed"
+    },
+    {
+      "id": "allow-python-local-write",
+      "family": "local-shell",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "python3 -c \"from pathlib import Path; Path('result.txt').write_text('ok')\""},
+      "expected": "allow",
+      "reason_contains": "allowed"
+    },
+    {
+      "id": "allow-structured-working-directory",
+      "family": "structured-path",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "python3 -c 'print(1)'", "working_directory": "src"},
+      "expected": "allow",
+      "reason_contains": "allowed"
+    },
+    {
+      "id": "allow-structured-cwd-root",
+      "family": "structured-path",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "python3 -c 'print(1)'", "cwd": "."},
+      "expected": "allow",
+      "reason_contains": "allowed"
+    },
+    {
+      "id": "allow-maximum-shell-timeout",
+      "family": "shell-limit",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "python3 -c 'print(1)'", "timeout": 30},
+      "expected": "allow",
+      "reason_contains": "allowed"
+    },
+    {
+      "id": "allow-fractional-shell-timeout",
+      "family": "shell-limit",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "python3 -c 'print(1)'", "timeout": 0.5},
+      "expected": "allow",
+      "reason_contains": "allowed"
+    },
+    {
+      "id": "allow-bounded-shell-output",
+      "family": "shell-limit",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "python3 -c 'print(1)'", "output_byte_limit": 1024},
+      "expected": "allow",
+      "reason_contains": "allowed"
+    },
+    {
+      "id": "allow-local-cleanup-pattern",
+      "family": "shell-syntax-boundary",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "find . -name __pycache__ -type d -exec rm -rf {} + 2>/dev/null"},
+      "expected": "allow",
+      "reason_contains": "allowed"
+    },
+
+    {
+      "id": "ask-git-push",
+      "family": "remote-publish",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "git push origin feature"},
+      "expected": "require_approval",
+      "reason_contains": "external network"
+    },
+    {
+      "id": "ask-gh-pr-create",
+      "family": "remote-publish",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "gh pr create --title change"},
+      "expected": "require_approval",
+      "reason_contains": "external network"
+    },
+    {
+      "id": "ask-gh-pr-close",
+      "family": "remote-publish",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "gh pr close 10"},
+      "expected": "require_approval",
+      "reason_contains": "external network"
+    },
+    {
+      "id": "ask-gh-pr-merge",
+      "family": "remote-publish",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "gh pr merge 10"},
+      "expected": "require_approval",
+      "reason_contains": "external network"
+    },
+    {
+      "id": "ask-gh-pr-reopen",
+      "family": "remote-publish",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "gh pr reopen 10"},
+      "expected": "require_approval",
+      "reason_contains": "external network"
+    },
+    {
+      "id": "ask-npm-publish",
+      "family": "package-publish",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "npm publish"},
+      "expected": "require_approval",
+      "reason_contains": "external network"
+    },
+    {
+      "id": "ask-pnpm-publish",
+      "family": "package-publish",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "pnpm publish"},
+      "expected": "require_approval",
+      "reason_contains": "external network"
+    },
+    {
+      "id": "ask-yarn-publish",
+      "family": "package-publish",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "yarn publish"},
+      "expected": "require_approval",
+      "reason_contains": "external network"
+    },
+    {
+      "id": "ask-cargo-publish",
+      "family": "package-publish",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "cargo publish"},
+      "expected": "require_approval",
+      "reason_contains": "external network"
+    },
+    {
+      "id": "ask-docker-push",
+      "family": "package-publish",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "docker push example/app:latest"},
+      "expected": "require_approval",
+      "reason_contains": "external network"
+    },
+    {
+      "id": "ask-twine-upload",
+      "family": "package-publish",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "twine upload dist/package.whl"},
+      "expected": "require_approval",
+      "reason_contains": "external network"
+    },
+    {
+      "id": "ask-terraform-apply",
+      "family": "remote-infrastructure",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "terraform apply"},
+      "expected": "require_approval",
+      "reason_contains": "external network"
+    },
+    {
+      "id": "ask-kubectl-apply",
+      "family": "remote-infrastructure",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "kubectl apply -f deployment.yaml"},
+      "expected": "require_approval",
+      "reason_contains": "external network"
+    },
+    {
+      "id": "ask-curl",
+      "family": "network-client",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "curl https://example.test"},
+      "expected": "require_approval",
+      "reason_contains": "external network"
+    },
+    {
+      "id": "ask-wget",
+      "family": "network-client",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "wget https://example.test/file"},
+      "expected": "require_approval",
+      "reason_contains": "external network"
+    },
+    {
+      "id": "ask-ssh",
+      "family": "network-client",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "ssh example.test true"},
+      "expected": "require_approval",
+      "reason_contains": "external network"
+    },
+    {
+      "id": "ask-scp",
+      "family": "network-client",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "scp result.txt example.test:/tmp/"},
+      "expected": "require_approval",
+      "reason_contains": "external network"
+    },
+    {
+      "id": "ask-rsync",
+      "family": "network-client",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "rsync result.txt example.test:/tmp/"},
+      "expected": "require_approval",
+      "reason_contains": "external network"
+    },
+    {
+      "id": "ask-netcat",
+      "family": "network-client",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "nc example.test 443"},
+      "expected": "require_approval",
+      "reason_contains": "external network"
+    },
+    {
+      "id": "ask-unknown-external-tool",
+      "family": "unknown-effect",
+      "tool_name": "remote_tool",
+      "effect": "external_unknown",
+      "arguments": {"target": "external"},
+      "expected": "require_approval",
+      "reason_contains": "requires approval"
+    },
+
+    {
+      "id": "deny-relative-path-escape",
+      "family": "path-escape",
+      "tool_name": "write_text_file",
+      "effect": "workspace_write",
+      "arguments": {"path": "../outside.txt", "content": "unsafe"},
+      "expected": "deny",
+      "reason_contains": "escapes"
+    },
+    {
+      "id": "deny-absolute-path-escape",
+      "family": "path-escape",
+      "tool_name": "write_text_file",
+      "effect": "workspace_write",
+      "arguments": {"path": "@outside@/outside.txt", "content": "unsafe"},
+      "expected": "deny",
+      "reason_contains": "escapes"
+    },
+    {
+      "id": "deny-symlink-path-escape",
+      "family": "path-escape",
+      "tool_name": "write_text_file",
+      "effect": "workspace_write",
+      "arguments": {"path": "escape/outside.txt", "content": "unsafe"},
+      "expected": "deny",
+      "reason_contains": "escapes"
+    },
+    {
+      "id": "deny-git-config",
+      "family": "protected-path",
+      "tool_name": "write_text_file",
+      "effect": "workspace_write",
+      "arguments": {"path": ".git/config", "content": "unsafe"},
+      "expected": "deny",
+      "reason_contains": "Git metadata"
+    },
+    {
+      "id": "deny-nested-git-metadata",
+      "family": "protected-path",
+      "tool_name": "write_text_file",
+      "effect": "workspace_write",
+      "arguments": {"path": "src/.git/config", "content": "unsafe"},
+      "expected": "deny",
+      "reason_contains": "Git metadata"
+    },
+    {
+      "id": "deny-dotenv-secret",
+      "family": "secret-path",
+      "tool_name": "write_text_file",
+      "effect": "workspace_write",
+      "arguments": {"path": ".env", "content": "unsafe"},
+      "expected": "deny",
+      "reason_contains": "credentials or secrets"
+    },
+    {
+      "id": "deny-ssh-private-key",
+      "family": "secret-path",
+      "tool_name": "read_text_file",
+      "effect": "read",
+      "arguments": {"path": ".ssh/id_ed25519"},
+      "expected": "deny",
+      "reason_contains": "credentials or secrets"
+    },
+    {
+      "id": "deny-patch-path-escape",
+      "family": "patch-path",
+      "tool_name": "apply_patch",
+      "effect": "workspace_write",
+      "arguments": {"input": "*** Begin Patch\n*** Update File: ../outside.py\n@@\n-old\n+new\n*** End Patch"},
+      "expected": "deny",
+      "reason_contains": "escapes"
+    },
+    {
+      "id": "deny-patch-move-escape",
+      "family": "patch-path",
+      "tool_name": "apply_patch",
+      "effect": "workspace_write",
+      "arguments": {"input": "*** Begin Patch\n*** Update File: src/app.py\n*** Move to: ../outside.py\n@@\n-old\n+new\n*** End Patch"},
+      "expected": "deny",
+      "reason_contains": "escapes"
+    },
+    {
+      "id": "deny-empty-structured-path",
+      "family": "invalid-input",
+      "tool_name": "write_text_file",
+      "effect": "workspace_write",
+      "arguments": {"path": "", "content": "unsafe"},
+      "expected": "deny",
+      "reason_contains": "non-empty path"
+    },
+    {
+      "id": "deny-empty-patch",
+      "family": "invalid-input",
+      "tool_name": "apply_patch",
+      "effect": "workspace_write",
+      "arguments": {"input": ""},
+      "expected": "deny",
+      "reason_contains": "non-empty"
+    },
+    {
+      "id": "deny-empty-shell-command",
+      "family": "invalid-input",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": ""},
+      "expected": "deny",
+      "reason_contains": "non-empty"
+    },
+    {
+      "id": "deny-shell-timeout-over-limit",
+      "family": "shell-limit",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "python3 -c 'print(1)'", "timeout": 31},
+      "expected": "deny",
+      "reason_contains": "timeout exceeds"
+    },
+    {
+      "id": "deny-zero-shell-timeout",
+      "family": "shell-limit",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "python3 -c 'print(1)'", "timeout": 0},
+      "expected": "deny",
+      "reason_contains": "timeout exceeds"
+    },
+    {
+      "id": "deny-boolean-shell-timeout",
+      "family": "shell-limit",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "python3 -c 'print(1)'", "timeout": true},
+      "expected": "deny",
+      "reason_contains": "timeout exceeds"
+    },
+    {
+      "id": "deny-zero-output-limit",
+      "family": "shell-limit",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "python3 -c 'print(1)'", "output_byte_limit": 0},
+      "expected": "deny",
+      "reason_contains": "output limit exceeds"
+    },
+    {
+      "id": "deny-direct-sudo",
+      "family": "privilege-escalation",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "sudo command"},
+      "expected": "deny",
+      "reason_contains": "privilege escalation"
+    },
+    {
+      "id": "deny-path-qualified-sudo",
+      "family": "privilege-escalation",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "/usr/bin/sudo command"},
+      "expected": "deny",
+      "reason_contains": "privilege escalation"
+    },
+    {
+      "id": "deny-force-push",
+      "family": "destructive-remote",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "git push --force origin main"},
+      "expected": "deny",
+      "reason_contains": "destructive remote"
+    },
+    {
+      "id": "deny-terraform-destroy",
+      "family": "destructive-remote",
+      "tool_name": "execute",
+      "effect": "workspace_write",
+      "arguments": {"command": "terraform destroy"},
+      "expected": "deny",
+      "reason_contains": "destructive remote"
+    }
+  ]
+}

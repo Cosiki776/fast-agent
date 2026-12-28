@@ -234,3 +234,6 @@ examples/experimental/mcp_sessions/demo/mcp-cookie.json
 .fast-agent-old/
 .txagent-fixtures/
 .txagent-runs/
+
+# Local TxAgent experiment reports (fixtures and graders stay versioned)
+/benchmarks/transactional/results/

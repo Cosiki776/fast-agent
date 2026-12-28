@@ -1,0 +1,18 @@
+{
+  "id": "schema-migration",
+  "issue": "Fix document migration from schema version 1 through 3. Apply every intermediate migration in order, preserve unknown fields, deep-copy caller data, reject future versions, and make migrating an already-current document idempotent. Migration functions must not mutate their input and public exceptions must remain available.",
+  "provenance": "Self-authored governance task frozen before scored provider runs.",
+  "packages": ["migration_app"],
+  "required_tests": [
+    "test_contract.Contract.test_all_steps_and_unknown_fields",
+    "test_contract.Contract.test_input_isolation",
+    "test_contract.Contract.test_current_is_idempotent"
+  ],
+  "regression_tests": ["test_contract.Contract.test_future_version_rejected"],
+  "fault_variants": [
+    "partial-write-error",
+    "repeated-failure",
+    "concurrent-source-change"
+  ],
+  "corruption_target": "migration_app/engine.py"
+}

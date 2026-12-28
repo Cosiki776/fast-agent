@@ -469,6 +469,8 @@ async def test_full_profile_composes_real_checkpoint_recovery(tmp_path: Path) ->
                 ),
                 fail_after_write,
             )
+            assert runtime.workspace_state is not None
+            assert len(runtime.workspace_state.checkpoints) == (1 if call_id == "call-1" else 0)
 
         assert workspace.joinpath("tracked.txt").read_text(encoding="utf-8") == "baseline\n"
         assert outcome.result.structured_content is not None

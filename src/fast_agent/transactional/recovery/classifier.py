@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from dataclasses import dataclass
 from enum import StrEnum
-from typing import Protocol
+from typing import TYPE_CHECKING, Protocol
 
 from mcp.types import CallToolResult, TextContent
 
@@ -17,7 +18,13 @@ from fast_agent.tools.filesystem_tool_definitions import (
 from fast_agent.tools.shell_process import process_result_metadata
 from fast_agent.transactional.execution import ToolExecutionRequest
 from fast_agent.transactional.models import RunId, ToolCallId, ToolEffect
-from fast_agent.utils.tool_names import SHELL_COMMAND_TOOL_NAMES
+from fast_agent.transactional.read_only_shell import read_only_shell_paths
+from fast_agent.utils.tool_names import POLL_PROCESS_TOOL_NAME, SHELL_COMMAND_TOOL_NAMES
+
+if TYPE_CHECKING:
+    from pathlib import Path
+
+_LOCAL_READ_TOOLS = frozenset({READ_TEXT_FILE_TOOL_NAME, POLL_PROCESS_TOOL_NAME})
 
 _WORKSPACE_WRITE_TOOLS = frozenset(
     {
@@ -63,7 +70,15 @@ class LocalCodingEffectClassifier:
     def __call__(self, request: ToolExecutionRequest, /) -> ToolEffect:
         if request.server_name is not None:
             return ToolEffect.EXTERNAL_UNKNOWN
-        if request.tool_name == READ_TEXT_FILE_TOOL_NAME:
+        if request.tool_name in _LOCAL_READ_TOOLS:
+            return ToolEffect.READ
+        if (
+            request.tool_name in SHELL_COMMAND_TOOL_NAMES
+            and "env" not in request.arguments
+            and "environment" not in request.arguments
+            and request.arguments.get("background", False) is False
+            and read_only_shell_paths(request.arguments.get("command")) is not None
+        ):
             return ToolEffect.READ
         if request.tool_name in _WORKSPACE_WRITE_TOOLS:
             return ToolEffect.WORKSPACE_WRITE
@@ -73,11 +88,18 @@ class LocalCodingEffectClassifier:
 class FailureClassifier:
     """Classify a failed MCP result and derive a stable repeat signature."""
 
+    def __init__(self, *, workspace: Path | None = None) -> None:
+        self._workspace = workspace.resolve() if workspace is not None else None
+
+    def bind_workspace(self, workspace: Path) -> None:
+        self._workspace = workspace.resolve()
+
     def classify(self, tool_name: str, result: CallToolResult) -> FailureClassification:
         status, error_type, message = _failure_fields(result)
         kind = _failure_kind(status, error_type, message)
         summary = message or status or f"{tool_name} returned an error"
         signature_message = _signature_message(tool_name, result, summary)
+        signature_message = _normalize_diagnostics(signature_message, self._workspace)
         payload = json.dumps(
             {
                 "error_type": error_type.casefold(),
@@ -160,6 +182,54 @@ def _signature_message(tool_name: str, result: CallToolResult, message: str) -> 
     if id_line != f"process_id: {process_id}":
         return message
     return f"{output}{separator}{exit_line}"
+
+
+def _normalize_diagnostics(message: str, workspace: Path | None) -> str:
+    """Normalize recognized diagnostic formats, never the stored result or summary.
+
+    Unregistered temporary paths, arbitrary numbers, hashes and resource IDs remain
+    evidence. These rules deliberately do not infer semantic error equivalence.
+    """
+    if workspace is not None:
+        # Retain relative paths and do not match sibling directories sharing a prefix.
+        message = re.sub(
+            r"(?<![\w/\\.-])" + re.escape(str(workspace)) + r"(?=[/\\])",
+            "<WORKSPACE>",
+            message,
+        )
+    message = re.sub(
+        r'(?m)^(\s*File "[^"\n]+", line )\d+(, in [^\n]+)?$',
+        r"\g<1><LINE>\g<2>",
+        message,
+    )
+    # Compiler-style diagnostics: file:line:column: error/warning, not arbitrary numbers.
+    message = re.sub(
+        r"(?m)^([^\n]+?):\d+:\d+:(?= (?:fatal error|error|warning):)",
+        r"\g<1>:<LINE>:<COLUMN>:",
+        message,
+    )
+    message = re.sub(
+        r"(<[\w.]+ object at )0x[0-9a-fA-F]+(>)",
+        r"\g<1><MEM_ADDR>\g<2>",
+        message,
+    )
+    # Only timestamped log prefixes with an explicit level, not timestamps in error data.
+    timestamp = (
+        r"\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}"
+        r"(?:[.,]\d+)?(?:Z|[+-]\d{2}:\d{2})?"
+    )
+    message = re.sub(
+        rf"(?m)^(?:{timestamp}|\[{timestamp}\])(?=\s+(?:DEBUG|INFO|WARNING|ERROR|CRITICAL)\b)",
+        "<TIME>",
+        message,
+    )
+    uuid = r"[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}"
+    message = re.sub(
+        rf"(?im)^((?:trace[_ -]?id|request[_ -]?id):\s*){uuid}(?=\s*$)",
+        r"\g<1><TRACE_ID>",
+        message,
+    )
+    return message
 
 
 def _failure_kind(status: str, error_type: str, message: str) -> FailureKind:

@@ -154,9 +154,8 @@ async def test_pilot_budget_and_failure_evidence_through_real_harness(
     if scenario == "success":
         assert result.status == "completed"
         assert result.verification_passed is True
-        assert result.promotion_result == (
-            "applied" if profile is TransactionalProfile.FULL else None
-        )
+        # A read-only task has no candidate changes to promote.
+        assert result.promotion_result is None
         assert not (output / "failure.json").exists()
     else:
         assert result.status == "failed"

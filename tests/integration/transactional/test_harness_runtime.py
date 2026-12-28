@@ -122,13 +122,14 @@ async def test_blocked_candidate_survives_session_close_even_when_cleanup_enable
                 session = await harness.session("retain-blocked", agent_name="main")
                 runtime = session.transactional_runtime
                 assert runtime is not None and runtime.workspace is not None
-                candidate = runtime.workspace
+                assert runtime.worktree is None
                 with pytest.raises(ValueError, match="verification-blocked"):
                     await session.send("/tx-verify true")
                 agent = cast("McpAgent", session.agent_app["main"])
                 agent._llm = _OneCommandThenDoneLlm("printf retained > result.txt")
                 with pytest.raises(VerificationAdmissionError):
                     await session.send("Create result.txt")
+                candidate = runtime.workspace
                 with pytest.raises(ValueError, match="Usage"):
                     await session.send("/tx-verify")
         assert (candidate / "result.txt").read_text() == "retained"
@@ -437,7 +438,7 @@ async def test_full_cli_denies_unknown_side_effect_before_shell_execution(
             assert harness_session is not None
             runtime = harness_session._record.transactional_runtime
             assert runtime is not None
-            assert runtime.worktree is not None
+            assert runtime.worktree is None
             cast("McpAgent", agent_app["main"])._llm = llm
 
             assert await harness_session.send("request an external side effect") == "done"
@@ -451,7 +452,8 @@ async def test_full_cli_denies_unknown_side_effect_before_shell_execution(
                 "status": "denied",
                 "reason": "Tool approval denied",
             }
-            assert not (runtime.worktree.worktree_path / "should-not-exist.txt").exists()
+            assert runtime.worktree is None
+            assert not (repository / "should-not-exist.txt").exists()
             observed = True
 
         with suppress_interactive_display():
@@ -487,7 +489,8 @@ async def test_full_harness_sessions_own_isolated_transactional_resources(
                     assert first_runtime is not None
                     assert second_runtime is not None
                     assert first_runtime.run_id != second_runtime.run_id
-                    assert first_runtime.workspace != second_runtime.workspace
+                    assert first_runtime.workspace == second_runtime.workspace == repository
+                    assert first_runtime.worktree is second_runtime.worktree is None
                     assert first_runtime.event_store.path != second_runtime.event_store.path
                     assert first_runtime.artifact_store.root != second_runtime.artifact_store.root
                     assert first_runtime.budget is not second_runtime.budget
@@ -518,7 +521,7 @@ async def test_full_harness_promotes_without_fixed_verification_and_cleans_workt
                 runtime = session.transactional_runtime
                 assert runtime is not None
                 assert runtime.workspace is not None
-                worktree_path = runtime.workspace
+                assert runtime.worktree is None
                 agent = cast("McpAgent", session.agent_app["main"])
                 llm = _OneCommandThenDoneLlm("printf abc > result.txt && cat result.txt")
                 llm.completion_stop_reason = stop_reason
@@ -535,6 +538,8 @@ async def test_full_harness_promotes_without_fixed_verification_and_cleans_workt
                     with pytest.raises(TransactionalRunTerminatedError, match="did not complete"):
                         await session.send("Create result.txt containing abc and check it.")
                     assert not repository.joinpath("result.txt").exists()
+                assert runtime.worktree is not None
+                worktree_path = runtime.worktree.worktree_path
 
         assert worktree_path is not None
         assert not worktree_path.exists()
@@ -614,8 +619,14 @@ async def test_full_session_starts_fresh_runs_without_losing_conversation(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "command",
-    ["cat tracked.txt", "printf changed > tracked.txt; printf 'user edit\\n' > tracked.txt"],
-    ids=["read-only", "reverted-edit"],
+    [
+        "cat tracked.txt",
+        "git status --short",
+        "git --no-optional-locks diff --no-ext-diff --no-textconv -- tracked.txt",
+        "rg edit tracked.txt",
+        "printf changed > tracked.txt; printf 'user edit\\n' > tracked.txt",
+    ],
+    ids=["file-read", "git-status", "git-diff", "search", "reverted-edit"],
 )
 async def test_unchanged_turn_skips_verifier_but_next_changed_turn_verifies(
     tmp_path: Path, command: str
@@ -641,6 +652,8 @@ async def test_unchanged_turn_skips_verifier_but_next_changed_turn_verifies(
                 first = session.transactional_runtime
                 assert first is not None and first.controller is not None
                 assert first.controller.state is RunState.AGENT_COMPLETED
+                if command != "printf changed > tracked.txt; printf 'user edit\\n' > tracked.txt":
+                    assert first.worktree is None
                 assert first.run_event_store is not None
                 kinds = [
                     item.event.kind for item in first.run_event_store.events_for_run(first.run_id)
@@ -736,10 +749,11 @@ async def test_full_harness_timeout_restores_checkpoint_and_hands_off_to_llm(
             assert harness_session is not None
             runtime = harness_session._record.transactional_runtime
             assert runtime is not None
-            assert runtime.worktree is not None
+            assert runtime.worktree is None
             cast("McpAgent", agent_app["main"])._llm = llm
 
             assert await harness_session.send("exercise recovery") == "done"
+            assert runtime.worktree is not None
             assert llm.final_request is not None
             tool_results = [
                 result
@@ -901,7 +915,8 @@ async def test_handoff_replans_through_tool_runner_then_verifies_and_promotes(
 
             assert harness_session is not None
             runtime = harness_session.transactional_runtime
-            assert runtime is not None and runtime.worktree is not None
+            assert runtime is not None and runtime.workspace_state is not None
+            assert runtime.worktree is None
             assert runtime.run_event_store is not None
             agent = agent_app["main"]
             assert isinstance(agent, McpAgent)
@@ -910,7 +925,12 @@ async def test_handoff_replans_through_tool_runner_then_verifies_and_promotes(
             else:
                 script = "from pathlib import Path; import time; Path('tracked.txt').write_text('wrong'); time.sleep(30)"
                 failure_command = shlex.join([sys.executable, "-c", script])
-            llm = _HandoffThenFixLlm(repository, runtime.worktree.worktree_path, failure_command)
+            llm = _HandoffThenFixLlm(repository, repository, failure_command)
+
+            def bind_candidate(path: Path) -> None:
+                llm.isolated = path
+
+            runtime.workspace_state.on_activate.append(bind_candidate)
             agent._llm = llm
             await harness_session.send("repair")
             assert llm.saw_handoff and llm.turns == 4

@@ -70,9 +70,11 @@ recovery. Policy approval and final workspace promotion are separate stages.
 
 In `full`, a conversation session retains its Agent and message history across user turns.
 After completion or a rejected promotion, the next user turn starts a new transactional Run
-from the current source workspace, with a fresh Run ID, worktree and budget. Automatic
-verification retries stay in the same Run. A failed Run remains stopped and requires a new
-session; it is not automatically restarted when process termination may be uncertain.
+from the current source workspace, with a fresh Run ID and budget; its worktree is created
+on the first admitted non-READ operation. Automatic verification retries stay in the same Run.
+A failed Run remains stopped and requires a new session, except when source changes aborted
+candidate initialization before execution. In particular, uncertain process termination never
+automatically restarts the Run.
 The optional `verification` command is reused only when a Run has actual managed-file changes
 relative to its starting Snapshot. Read-only turns and edits reverted to the starting content
 skip verification and promotion, and are recorded as Agent-completed, not verified. Existing
@@ -103,9 +105,64 @@ uncertain tool termination, remain terminal.
 The verification timeout must also respect `shell_terminal_timeout_seconds`.
 This application-level check does not sandbox code invoked by the command.
 
+Known local structured READ tools are `read_text_file` and `poll_process`. Polling reads
+process output/status and may wait; it does not prove the observed process has stopped
+writing. Shell terminal-state requirements remain unchanged. Unknown tools and external
+MCP tools are not trusted as READ based on their names or self-declared metadata.
+
+The local effect classifier recognizes a narrow set of literal Shell reads to avoid
+unnecessary Checkpoints: `pwd` (optional `-L`/`-P`), `ls` (short flags `a/l/h/d`),
+`cat` (optional `-n`), `wc` (short flags `l/w/c`), `head`/`tail` (optional
+`-n N` or `-c N`, nonnegative decimal N), `stat`, `file`, restricted `rg`/`grep`,
+restricted `jq`, exact version queries, and selected Git metadata queries. Git status,
+log, rev-parse, ls-files, branch listing, remote listing and describe forms expose metadata.
+Git diff and blame require explicit paths after `--` so Policy can reject credential paths;
+diff external helpers and text conversion must be disabled. `--no-optional-locks` is supported
+for Git queries. A plain allowed status query may refresh Git's optional index stat cache, but
+does not change managed file content, staged entries, HEAD or refs. File-reading commands require explicit files;
+`ls` defaults to the current directory. Options precede operands. Literal ASCII paths
+may be quoted, including spaces. Policy still checks these paths, including resolved
+symlinks, against the workspace and protected paths. READ never bypasses admission.
+Compound syntax, expansion, redirection, background execution, unknown options,
+executable paths and unsupported commands retain `WORKSPACE_WRITE` classification.
+External MCP calls remain `EXTERNAL_UNKNOWN` regardless of their name. Network,
+package-manager and interactive commands are not included.
+This is a Checkpoint optimization for trusted local shells/executables and startup
+configuration, not a proof of arbitrary command purity or a replacement for a sandbox.
+Full Harness runs initially record a source fingerprint and read from the source workspace.
+The first admitted non-READ call captures the Snapshot and initializes one detached Worktree;
+later calls reuse it. Source changes before or during activation abort the pending operation
+and Run; a new user turn can start a fresh Run. Denied calls do not initialize a candidate.
+Local tools switch to the candidate, and subsequent WORKSPACE_WRITE calls create checkpoints.
+Pure question/read runs skip candidate creation, fixed verification and promotion. External
+effects still cannot be undone by a local checkpoint. This is not an atomic filesystem snapshot
+or an OS sandbox. Fixed verification retains its
+separate pre-verification Checkpoint even when its command matches a READ form.
+
 Recovery `CONTINUE` returns the tool error to the Agent without rollback. This includes
-invalid arguments, ordinary tool Policy denials, repeated read failures, and repeated
+invalid arguments, ordinary tool Policy denials, ordinary read failures (first or repeated), and repeated
 write failures without a Checkpoint. It does not authorize bypassing Policy or Run budgets.
+Read failures return the existing tool error without a Recovery Handoff or consuming recovery
+attempts; the model decides how to adjust within the remaining Run budget. Recovery now has
+three actions: `CONTINUE`, `ROLLBACK_REPLAN`, and `ABORT`. A successful rollback supplies a
+Recovery Handoff describing the restored workspace through the Tool Result.
+Successful WORKSPACE_WRITE transactions and successful rollbacks clear accumulated failure
+counts and automatic rollback targets. Successful reads retain them. Later failures therefore
+start a new episode after a successful write or rollback, without resetting recovery budgets
+or deleting historical events and evidence. Checkpoint manifests are retained only while they can
+still be used for rollback. Their file and Git index content is stored once per Run in a SHA-256
+content-addressed store; releasing a manifest removes objects that no remaining checkpoint uses.
+A successful write is a rollback boundary, not proof that the underlying problem has been fixed;
+failure-signature matching remains heuristic.
+Signatures use the tool name, failure kind, error type and normalized error message. Normalization
+folds case and whitespace, removes the native Shell's verified generated process-ID footer,
+and masks recognized Python traceback line numbers, compiler diagnostic line/column numbers,
+standard object memory addresses, timestamped log prefixes with explicit levels, and standalone
+UUID-valued Trace ID/Request ID lines. The registered active workspace root is replaced while
+relative file paths are retained. Other temporary paths, arbitrary IDs/hashes, input numbers,
+module names and exit codes are preserved. Raw results and diagnostic summaries are unchanged.
+Matching is exact after normalization, not semantic similarity. Different intervening failures
+do not reset per-signature counts; only successful writes or rollbacks end the episode.
 Recovery `ABORT` is terminal: budget exhaustion or workspace divergence records Run failure
 and propagates out of the tool loop, preventing further Agent repair and promotion.
 Exhausting the recovery-attempt budget also aborts; a failed checkpoint restore is terminal.

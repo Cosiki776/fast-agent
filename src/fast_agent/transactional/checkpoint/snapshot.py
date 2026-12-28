@@ -128,6 +128,10 @@ class WorkspaceSnapshotManager:
         )
         return snapshot
 
+    def current_fingerprint(self) -> WorkspaceFingerprint:
+        """Inspect source state without saving a snapshot or retaining file contents."""
+        return _fingerprint(self._capture(include_content=False))
+
     def materialize(self, snapshot: WorkspaceSnapshot, worktree: WorktreeMetadata) -> None:
         self._validate_snapshot(snapshot)
         self._validate_worktree(snapshot, worktree)

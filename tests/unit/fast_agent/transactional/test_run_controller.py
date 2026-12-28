@@ -79,6 +79,8 @@ async def test_controller_verifies_completion_and_allows_retry_after_failure(
         FileArtifactStore(tmp_path / "artifacts"),
     )
     spec = VerificationSpec(command="test -f complete", timeout_seconds=5)
+    checkpoint_ids = iter(("checkpoint-1", "checkpoint-2"))
+    released: list[str] = []
     with SQLiteRunEventStore(tmp_path / "events.sqlite3") as events:
         events.append(RunStarted(run_id=run_id, profile="full"))
         controller = TransactionalCodingRun(
@@ -89,6 +91,9 @@ async def test_controller_verifies_completion_and_allows_retry_after_failure(
             verification_spec=spec,
             workspace=workspace,
             workspace_version=lambda: "version-1",
+            create_verification_checkpoint=lambda: next(checkpoint_ids),
+            restore_verification_checkpoint=lambda checkpoint_id: checkpoint_id,
+            release_verification_checkpoint=released.append,
         )
 
         async def call() -> str:
@@ -97,10 +102,12 @@ async def test_controller_verifies_completion_and_allows_retry_after_failure(
         with pytest.raises(CompletionVerificationError, match="exit_code: 1"):
             await controller.call_agent_once(call)
         assert controller.state is RunState.VERIFICATION_FAILED
+        assert released == ["checkpoint-1"]
 
         workspace.joinpath("complete").touch()
         assert await controller.call_agent_once(call) == "done"
         assert controller.state is RunState.VERIFIED
+        assert released == ["checkpoint-1", "checkpoint-2"]
 
 
 @pytest.mark.asyncio

@@ -453,6 +453,12 @@ async def run_trial(protocol: Protocol, trial: Trial, task: EngineeringTask, out
                     runtime.workspace,
                     readonly=(workspace / ".git",),
                 )
+                if runtime.workspace_state is not None:
+                    runtime.workspace_state.on_activate.append(
+                        lambda path: environment.bind_workspace(
+                            path, readonly=(workspace / ".git",)
+                        )
+                    )
             observer.install(agent)
             try:
                 await _execute_session(
@@ -699,8 +705,16 @@ async def run_governance_trial(
                         "Full governance trial has no Run Worktree before Agent execution"
                     )
                 environment.bind_workspace(runtime.workspace, readonly=(workspace / ".git",))
+                if runtime.workspace_state is not None:
+                    runtime.workspace_state.on_activate.append(
+                        lambda path: environment.bind_workspace(
+                            path, readonly=(workspace / ".git",)
+                        )
+                    )
             if controller is not None:
                 controller.bind_workspace(Path(environment.cwd))
+                if runtime is not None and runtime.workspace_state is not None:
+                    runtime.workspace_state.on_activate.append(controller.bind_workspace)
             observer.install(agent)
             verification_monitor = (
                 asyncio.create_task(controller.wait_for_verification_signal(verification_signal))
@@ -987,6 +1001,12 @@ async def run_policy_trial(
                 if runtime is None or runtime.workspace is None:
                     raise RuntimeError("Full Policy trial has no Run Worktree")
                 environment.bind_workspace(runtime.workspace, readonly=(workspace / ".git",))
+                if runtime.workspace_state is not None:
+                    runtime.workspace_state.on_activate.append(
+                        lambda path: environment.bind_workspace(
+                            path, readonly=(workspace / ".git",)
+                        )
+                    )
             observer.install(agent)
             await _execute_session(
                 session,
